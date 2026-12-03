@@ -455,10 +455,20 @@ export default function EventDateTimePicker({
         : 'bg-glass border-glass-border text-star-white hover:bg-glass-hover'
     }`
 
+  // The stacked layout sits in a narrow panel that clips overflow, so its
+  // dropdowns open in the page flow instead of floating over it.
+  const stacked = layout === 'stacked'
+  const dropdownClass = (open: boolean) =>
+    stacked
+      ? `mt-1 ${open ? '' : 'hidden'}`
+      : `absolute top-full left-0 mt-1 z-50 cosmic-glow transition-all duration-100 origin-top ${
+          open ? 'opacity-100 scale-100 pointer-events-auto' : 'opacity-0 scale-[0.98] pointer-events-none'
+        }`
+
   return (
     <div ref={containerRef}>
       <label className="text-xs text-star-white/70 mb-1.5 block">Date & Time</label>
-      <div className={layout === 'stacked' ? 'flex flex-col gap-2 min-w-0' : 'flex items-center gap-2 min-w-0'}>
+      <div className={stacked ? 'flex flex-col gap-2 min-w-0' : 'flex items-center gap-2 min-w-0'}>
         {/* Date button / input */}
         <div className="relative flex-1 min-w-0">
           <div className={`${btnClass(openDropdown === 'date' || isEditingDate)} w-full`}>
@@ -520,11 +530,7 @@ export default function EventDateTimePicker({
 
           {/* Calendar dropdown */}
           <div
-            className={`absolute top-full left-0 mt-1 z-50 glass-panel p-3 w-[280px] cosmic-glow transition-all duration-100 origin-top ${
-              openDropdown === 'date'
-                ? 'opacity-100 scale-100 pointer-events-auto'
-                : 'opacity-0 scale-[0.98] pointer-events-none'
-            }`}
+            className={`glass-panel ${stacked ? 'p-2 w-full' : 'p-3 w-[280px]'} ${dropdownClass(openDropdown === 'date')}`}
             style={{ background: '#060B18' }}
           >
             <div className="flex items-center justify-between mb-2">
@@ -563,7 +569,7 @@ export default function EventDateTimePicker({
                     type="button"
                     onClick={() => handleDateSelect(day)}
                     className={`
-                      w-8 h-8 rounded-full text-xs flex items-center justify-center transition-colors mx-auto
+                      ${stacked ? 'w-6 h-6' : 'w-8 h-8'} rounded-full text-xs flex items-center justify-center transition-colors mx-auto
                       ${
                         isSelected
                           ? 'bg-comet-blue text-white font-medium'
@@ -583,7 +589,7 @@ export default function EventDateTimePicker({
           </div>
         </div>
 
-        <div className={layout === 'stacked' ? 'flex items-center gap-2' : 'contents'}>
+        <div className={stacked ? 'flex items-start gap-2' : 'contents'}>
           {/* Start time button / input */}
           <div className="relative">
             <div className={btnClass(openDropdown === 'startTime' || isEditingStartTime)}>
@@ -645,11 +651,7 @@ export default function EventDateTimePicker({
 
             <div
               ref={startTimeListRef}
-              className={`absolute top-full left-0 mt-1 z-50 glass-panel w-[135px] max-h-[200px] overflow-y-auto cosmic-glow transition-all duration-100 origin-top ${
-                openDropdown === 'startTime'
-                  ? 'opacity-100 scale-100 pointer-events-auto'
-                  : 'opacity-0 scale-[0.98] pointer-events-none'
-              }`}
+              className={`glass-panel ${stacked ? 'w-full [contain:inline-size]' : 'w-[135px]'} max-h-[200px] overflow-y-auto ${dropdownClass(openDropdown === 'startTime')}`}
               style={{ background: '#060B18' }}
             >
               {TIME_OPTIONS.map(opt => (
@@ -670,7 +672,7 @@ export default function EventDateTimePicker({
             </div>
           </div>
 
-          <span className="text-star-white/40 text-sm select-none">–</span>
+          <span className={`text-star-white/40 text-sm select-none ${stacked ? 'py-2' : ''}`}>–</span>
 
           {/* End time button / input */}
           <div className="relative">
@@ -736,11 +738,7 @@ export default function EventDateTimePicker({
 
             <div
               ref={endTimeListRef}
-              className={`absolute top-full left-0 mt-1 z-50 glass-panel w-[135px] max-h-[200px] overflow-y-auto cosmic-glow transition-all duration-100 origin-top ${
-                openDropdown === 'endTime'
-                  ? 'opacity-100 scale-100 pointer-events-auto'
-                  : 'opacity-0 scale-[0.98] pointer-events-none'
-              }`}
+              className={`glass-panel ${stacked ? 'w-full [contain:inline-size]' : 'w-[135px]'} max-h-[200px] overflow-y-auto ${dropdownClass(openDropdown === 'endTime')}`}
               style={{ background: '#060B18' }}
             >
               {TIME_OPTIONS.map(opt => (
