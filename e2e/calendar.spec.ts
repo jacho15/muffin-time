@@ -10,6 +10,8 @@ async function createCalendar(page: Page, name: string) {
   await page.getByRole('button', { name: 'Add calendar' }).click()
   await page.getByPlaceholder('Calendar name').fill(name)
   await page.getByRole('button', { name: 'Create Calendar' }).click()
+  // The dialog fades out and still covers the grid until it is gone.
+  await expect(page.getByPlaceholder('Calendar name')).toBeHidden()
   await expect(page.getByRole('button', { name })).toBeVisible()
 }
 
