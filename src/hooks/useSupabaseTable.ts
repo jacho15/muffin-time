@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { supabase } from '../lib/supabase'
 import { queryCache, inflightQueries } from '../lib/tableCache'
+import * as localDb from '../lib/localDb'
+import { isSignedInAs } from '../lib/session'
 import { useAuth } from './useAuth'
 import { useToast } from './useToast'
 
@@ -11,6 +13,20 @@ export type MutationOpts = { silent?: boolean }
 const MSG_SAVE = "Couldn't save your changes. Check your connection and try again."
 const MSG_DELETE = "Couldn't delete that. Check your connection and try again."
 const MSG_LOAD = "Couldn't load your latest data. Check your connection."
+
+/** Orders local rows like the server query (PostgREST): nulls last when ascending,
+ *  nulls first when descending, stable for ties. */
+function sortRows<Row>(rows: Row[], orderBy: string, ascending: boolean): Row[] {
+  const dir = ascending ? 1 : -1
+  return [...rows].sort((a, b) => {
+    const av = (a as Record<string, unknown>)[orderBy] as string | number | boolean | null | undefined
+    const bv = (b as Record<string, unknown>)[orderBy] as string | number | boolean | null | undefined
+    const aNull = av === null || av === undefined
+    const bNull = bv === null || bv === undefined
+    if (aNull || bNull) return aNull === bNull ? 0 : (aNull ? 1 : -1) * dir
+    return av < bv ? -dir : av > bv ? dir : 0
+  })
+}
 
 export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Row>>(
   table: string,
@@ -62,6 +78,28 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
         }
       }
 
+      if (!force) {
+        // First load: show the local copy right away, then refresh from the network.
+        const local = sortRows(await localDb.getAll<Row>(table, user.id), orderBy, ascending)
+        const cachedRows = queryCache.get(queryKey)
+        if (cachedRows) {
+          setRows(cachedRows as Row[])
+          setLoading(false)
+          return
+        }
+        if (local.length > 0) {
+          rowsRef.current = local
+          setRows(local)
+          setLoading(false)
+        }
+      }
+
+      if (!navigator.onLine) {
+        // Offline: keep what we have, no fetch and no error toast.
+        setLoading(false)
+        return
+      }
+
       const inflight = inflightQueries.get(queryKey)
       if (inflight) {
         const sharedRows = await inflight
@@ -70,7 +108,16 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
         return
       }
 
+      // Rows fetched before a sign-out must not reach IndexedDB or the shared cache.
+      const gen = localDb.getGeneration()
+      let cacheable = true
       const fetchPromise = (async () => {
+        // Without a session for this user the request goes out as anon and RLS returns
+        // an empty list, which is not the user's real data. Keep what we have, no toast.
+        if (!(await isSignedInAs(user.id))) {
+          cacheable = false
+          return rowsRef.current as unknown[]
+        }
         const { data, error } = await supabase
           .from(table)
           .select('*')
@@ -78,17 +125,25 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
           .order(orderBy, { ascending })
           .limit(500)
         if (error) {
-          pushToast(MSG_LOAD)
+          // Only toast when the browser thinks it is online; offline is expected.
+          if (navigator.onLine) pushToast(MSG_LOAD)
           // Keep whatever we already have rather than blanking the view.
           return rowsRef.current as unknown[]
         }
-        return (data ?? []) as unknown[]
+        const fetched = (data ?? []) as Row[]
+        // Second guard: an empty answer over local rows is only believed while the session still holds.
+        if (fetched.length === 0 && rowsRef.current.length > 0 && !(await isSignedInAs(user.id))) {
+          cacheable = false
+          return rowsRef.current as unknown[]
+        }
+        void localDb.replaceAll(table, user.id, fetched, gen)
+        return fetched as unknown[]
       })()
 
       inflightQueries.set(queryKey, fetchPromise)
       try {
         const nextRows = await fetchPromise
-        queryCache.set(queryKey, nextRows)
+        if (cacheable && localDb.getGeneration() === gen) queryCache.set(queryKey, nextRows)
         setRows(nextRows as Row[])
         setLoading(false)
       } finally {
@@ -102,6 +157,16 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
     refetch()
   }, [refetch])
 
+  // Refresh from the server when the connection returns.
+  useEffect(() => {
+    if (isGuest || !user) return
+    const handler = () => {
+      void refetch(true)
+    }
+    window.addEventListener('online', handler)
+    return () => window.removeEventListener('online', handler)
+  }, [isGuest, user, refetch])
+
   const create = async (values: Insert, opts?: MutationOpts) => {
     if (isGuest) {
       const newRow = {
@@ -113,6 +178,7 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
       return newRow
     }
 
+    const gen = localDb.getGeneration()
     const { data, error } = await supabase
       .from(table)
       .insert(values as never)
@@ -122,7 +188,10 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
       if (!opts?.silent) pushToast(MSG_SAVE)
       throw error
     }
-    if (data) setRowsAndCache(prev => [...prev, data as Row])
+    if (data) {
+      setRowsAndCache(prev => [...prev, data as Row])
+      void localDb.put(table, data as Row, gen)
+    }
     return data as Row
   }
 
@@ -133,6 +202,7 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
       return updated
     }
 
+    const gen = localDb.getGeneration()
     const { data, error } = await supabase
       .from(table)
       .update(updates as never)
@@ -143,7 +213,10 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
       if (!opts?.silent) pushToast(MSG_SAVE)
       throw error
     }
-    if (data) setRowsAndCache(prev => prev.map(r => (r.id === id ? (data as Row) : r)))
+    if (data) {
+      setRowsAndCache(prev => prev.map(r => (r.id === id ? (data as Row) : r)))
+      void localDb.put(table, data as Row, gen)
+    }
     return data as Row
   }
 
@@ -153,12 +226,14 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
       return
     }
 
+    const gen = localDb.getGeneration()
     const { error } = await supabase.from(table).delete().eq('id', id)
     if (error) {
       if (!opts?.silent) pushToast(MSG_DELETE)
       throw error
     }
     setRowsAndCache(prev => prev.filter(r => r.id !== id))
+    void localDb.remove(table, id, gen)
   }
 
   return { rows, setRows: setRowsAndCache, loading, refetch, create, update, remove }
