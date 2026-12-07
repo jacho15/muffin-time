@@ -4,7 +4,7 @@ async function getSwRegistration(): Promise<ServiceWorkerRegistration | null> {
   if (swRegistration) return swRegistration
   if (!('serviceWorker' in navigator)) return null
   try {
-    swRegistration = await navigator.serviceWorker.register('/sw.js')
+    swRegistration = (await navigator.serviceWorker.getRegistration()) ?? null
     return swRegistration
   } catch {
     return null
@@ -30,9 +30,13 @@ export async function sendNotification(title: string, body?: string) {
   if (!('Notification' in window) || Notification.permission !== 'granted') return
 
   const reg = await getSwRegistration()
-  if (reg) {
-    reg.showNotification(title, { body, icon: '/favicon.ico' })
-  } else {
-    new Notification(title, { body })
+  if (reg?.active) {
+    try {
+      await reg.showNotification(title, { body, icon: '/favicon.ico' })
+      return
+    } catch {
+      // fall through to the page-level notification
+    }
   }
+  new Notification(title, { body })
 }

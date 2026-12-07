@@ -6,6 +6,7 @@ import { FocusTimerProvider } from './hooks/useFocusTimer'
 import { ToastProvider } from './hooks/useToast'
 import ErrorBoundary from './components/ErrorBoundary'
 import AppLayout from './components/layout/AppLayout'
+import UpdatePrompt from './components/UpdatePrompt'
 
 const AuthPage = lazy(() => import('./components/auth/AuthPage'))
 const EventsView = lazy(() => import('./components/events/EventsView'))
@@ -107,6 +108,7 @@ export default function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
+        <UpdatePrompt />
         <ErrorBoundary>
           <Routes>
             <Route path="/auth" element={<AuthRoute />} />

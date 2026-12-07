@@ -5,6 +5,8 @@ const PORT = 5174
 // End-to-end tests run in guest mode (no Supabase account or network writes).
 export default defineConfig({
   testDir: 'e2e',
+  // Needs the production build; run via playwright.offline.config.ts
+  testIgnore: 'offline.spec.ts',
   fullyParallel: true,
   retries: process.env.CI ? 2 : 0,
   reporter: process.env.CI ? 'github' : 'list',
