@@ -29,11 +29,21 @@ Browser (React SPA) ──supabase-js──▶ Supabase Postgres (row-level secu
 ```
 
 - **Data access**: the SPA talks to Supabase directly with the public anon key and relies on row-level security to scope rows to their owner (queries also filter by `user_id`). The two server functions use the service-role key and verify the caller's Supabase JWT (or a cron secret) first.
-- **Client cache**: `useSupabaseTable` fetches each table once and shares the rows between components through an in-memory cache. Writes update the shared list once Supabase confirms them; failures show a toast instead of failing silently.
+- **Client cache**: `useSupabaseTable` shows the local copy first, fetches each table once and shares the rows between components through an in-memory cache. Writes change that list and the local copy right away and are sent to Supabase in the background (see Offline below).
 - **Recurring events**: only the series and its exceptions are stored. `expandItems` (`src/lib/recurrence.ts`) expands each series into occurrences for the visible week, and `placeOnOccurrenceDate` (`src/lib/eventOccurrences.ts`) moves each one onto its date.
 - **Time zones**: timestamps are stored in UTC (`timestamptz`) and always turned into dates in the viewer's local time zone. Occurrences keep their local wall-clock time, so a weekly 6 PM lecture stays at 6 PM across daylight-saving changes. Plain dates (task due dates, period logs) are stored as `YYYY-MM-DD` with no time zone. The cron job uses `CYCLE_TZ` to decide what "today" is.
-- **Timer persistence**: a running session is written to the database when it starts. If the tab closes, a snapshot in `localStorage` restores it as paused, or finalizes it after a grace period.
+- **Timer persistence**: a running session is saved locally (and queued for Supabase) when it starts, so it also starts offline. If the tab closes, a snapshot in `localStorage` restores it as paused, or finalizes it after a grace period.
 - **Notifications without duplicates**: `cycle-notify` records the last phase it notified about and only updates that after a successful send. Running it twice (cron plus an in-app trigger) is harmless, and a failed send is retried on the next run.
+
+## Offline
+
+The app opens and works with no network after one online visit.
+
+- **App shell**: a service worker precaches the build, so the app loads offline (`src/sw.ts`).
+- **Local copy**: every table is mirrored in IndexedDB (`src/lib/localDb.ts`). Screens render from it first, then refresh from Supabase when online.
+- **Outbox**: writes (create, edit, delete) change the screen and the local copy at once and are queued in an IndexedDB outbox. The sync engine (`src/lib/syncEngine.ts`) sends them one at a time, in order, so a subject is created before the sessions that use it. Edits to the same row are merged while they wait. Inserts are sent as upserts, so a retry is safe. A small pill shows "Offline", "Syncing N changes…" or a retry button if sending is stuck.
+- **Failures**: a lost connection just waits and retries. If Supabase rejects a write for good, it is dropped, the table is reloaded from the server and a toast says the change was undone. Signing out with unsent changes asks first.
+- **Known limits**: one device only, and last write wins (no merge across devices). The first visit needs a connection. Installable-app icons are missing.
 
 ## Design decision: expand recurrences on the client
 

@@ -11,7 +11,10 @@ const mocks = vi.hoisted(() => ({
   signOut: undefined as unknown as () => Promise<{ error: unknown }>,
   signOutArgs: [] as unknown[],
   callback: null as AuthCallback | null,
+  flushNow: undefined as unknown as () => Promise<void>,
 }))
+
+vi.mock('../lib/syncEngine', () => ({ flushNow: () => mocks.flushNow() }))
 
 vi.mock('../lib/supabase', () => ({
   AUTH_STORAGE_KEY: 'sb-test-auth-token',
@@ -54,6 +57,7 @@ describe('useAuth offline fallback', () => {
     mocks.signOutArgs = []
     mocks.getSession = () => Promise.resolve({ data: { session: null }, error: null })
     mocks.signOut = () => Promise.resolve({ error: null })
+    mocks.flushNow = vi.fn(() => Promise.resolve())
     setOnline(true)
     await localDb.clearAll()
   })
@@ -207,5 +211,148 @@ describe('useAuth offline fallback', () => {
     expect(localStorage.getItem(CACHE_KEY)).toBeNull()
     expect(localStorage.getItem('sb-test-auth-token')).toBeNull()
     expect(await localDb.getAll('todos', 'u1')).toEqual([])
+  })
+
+  describe('unsent writes', () => {
+    const queue = (userId: string, n: number): Promise<void> =>
+      localDb
+        .outboxApply(userId, () => ({
+          add: {
+            user_id: userId,
+            table: 'todos',
+            op: 'insert',
+            row_id: `t${Math.random()}`,
+            payload: {},
+            created_at: new Date().toISOString(),
+            attempts: 0,
+          },
+        }))
+        .then(() => (n > 1 ? queue(userId, n - 1) : undefined))
+
+    async function renderSignedIn(userId = 'u1') {
+      mocks.getSession = () => Promise.resolve({ data: { session: sessionFor(userId) }, error: null })
+      const hook = renderAuth()
+      await waitFor(() => expect(hook.result.current.user?.id).toBe(userId))
+      return hook
+    }
+    const signOut = (hook: ReturnType<typeof renderAuth>) =>
+      act(async () => {
+        await hook.result.current.signOut()
+      })
+
+    let confirm: ReturnType<typeof vi.spyOn>
+    beforeEach(async () => {
+      await localDb.clearOutbox()
+      confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    })
+
+    it('signs out without asking or flushing when nothing is waiting', async () => {
+      const hook = await renderSignedIn()
+      await signOut(hook)
+      expect(confirm).not.toHaveBeenCalled()
+      expect(mocks.flushNow).not.toHaveBeenCalled()
+      expect(hook.result.current.user).toBeNull()
+    })
+
+    it('flushes first when online and signs out without asking if everything was sent', async () => {
+      const hook = await renderSignedIn()
+      await queue('u1', 2)
+      mocks.flushNow = vi.fn(async () => localDb.clearOutbox('u1'))
+      await signOut(hook)
+      expect(mocks.flushNow).toHaveBeenCalledTimes(1)
+      expect(confirm).not.toHaveBeenCalled()
+      expect(hook.result.current.user).toBeNull()
+    })
+
+    it('asks when writes remain, and cancel keeps the session, the data and the outbox', async () => {
+      const hook = await renderSignedIn()
+      await localDb.put('todos', { id: 'a', user_id: 'u1' })
+      await queue('u1', 3)
+      confirm.mockReturnValue(false)
+      await signOut(hook)
+      expect(confirm).toHaveBeenCalledWith(
+        "You have 3 changes that haven't synced and will be lost if you sign out. Sign out anyway?",
+      )
+      expect(mocks.signOutArgs).toEqual([])
+      expect(hook.result.current.user?.id).toBe('u1')
+      expect(await localDb.outboxCount('u1')).toBe(3)
+      expect(await localDb.getAll('todos', 'u1')).toHaveLength(1)
+    })
+
+    it('confirm signs out and drops the unsent writes of this user', async () => {
+      const hook = await renderSignedIn()
+      await queue('u1', 2)
+      await signOut(hook)
+      expect(confirm).toHaveBeenCalledTimes(1)
+      expect(mocks.signOutArgs).toEqual([{ scope: 'local' }])
+      expect(hook.result.current.user).toBeNull()
+      expect(await localDb.outboxCount('u1')).toBe(0)
+    })
+
+    it('does not try to flush while offline, and still asks', async () => {
+      const hook = await renderSignedIn()
+      await queue('u1', 1)
+      setOnline(false)
+      await signOut(hook)
+      expect(mocks.flushNow).not.toHaveBeenCalled()
+      expect(confirm).toHaveBeenCalledWith(
+        "You have 1 change that hasn't synced and will be lost if you sign out. Sign out anyway?",
+      )
+    })
+
+    it('ignores a second sign-out while the first is still running', async () => {
+      const hook = await renderSignedIn()
+      await queue('u1', 1)
+      let release!: () => void
+      mocks.flushNow = vi.fn(() => new Promise<void>(resolve => (release = resolve)))
+      let first!: Promise<void>
+      let second!: Promise<void>
+      await act(async () => {
+        first = hook.result.current.signOut()
+        second = hook.result.current.signOut()
+        await second
+        await waitFor(() => expect(mocks.flushNow).toHaveBeenCalled())
+        release()
+        await first
+      })
+      expect(mocks.flushNow).toHaveBeenCalledTimes(1)
+      expect(confirm).toHaveBeenCalledTimes(1)
+      expect(mocks.signOutArgs).toEqual([{ scope: 'local' }])
+    })
+
+    it('stops waiting for the flush after 5 seconds and asks', async () => {
+      const hook = await renderSignedIn()
+      await queue('u1', 2)
+      mocks.flushNow = vi.fn(() => new Promise<void>(() => {}))
+      // Run the 5 second wait at once, leave every other timer alone.
+      const waits: unknown[] = []
+      const realSetTimeout = globalThis.setTimeout
+      vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number, ...args: unknown[]) => {
+        if (ms === 5000) {
+          waits.push(ms)
+          return realSetTimeout(fn, 0)
+        }
+        return realSetTimeout(fn, ms, ...args)
+      }) as typeof setTimeout)
+      await signOut(hook)
+      expect(waits).toEqual([5000])
+      expect(mocks.flushNow).toHaveBeenCalledTimes(1)
+      expect(confirm).toHaveBeenCalledTimes(1)
+    })
+
+    it('signing in as a different user drops the unsent writes of the other user', async () => {
+      await queue('u1', 2)
+      await queue('u2', 1)
+      await renderSignedIn('u2')
+      await waitFor(async () => expect(await localDb.outboxCount('u1')).toBe(0))
+      expect(await localDb.outboxCount('u2')).toBe(1)
+    })
+
+    it('signing in as the same user keeps their unsent writes', async () => {
+      await queue('u1', 2)
+      await renderSignedIn('u1')
+      await act(async () => {})
+      expect(await localDb.outboxCount('u1')).toBe(2)
+    })
   })
 })

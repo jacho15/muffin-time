@@ -14,9 +14,11 @@ export function useSyncEngine() {
   }, [userId, isGuest])
 }
 
-/** Unsent writes, whether a send is running, and whether the browser is online. */
+/** Unsent writes, whether a send is running, whether the browser is online, whether the
+ *  writes wait for a session, and whether sending is stuck (it keeps failing and writes are
+ *  still waiting). A lost connection or a missing session is not stuck. */
 export function useSyncStatus() {
-  const { pending, syncing } = useSyncExternalStore(subscribe, getStatus)
+  const { pending, syncing, stuck, waitingForSignIn } = useSyncExternalStore(subscribe, getStatus)
   const [online, setOnline] = useState(() => navigator.onLine)
   useEffect(() => {
     const update = () => setOnline(navigator.onLine)
@@ -27,5 +29,5 @@ export function useSyncStatus() {
       window.removeEventListener('offline', update)
     }
   }, [])
-  return { pending, syncing, online }
+  return { pending, syncing, online, waitingForSignIn, stuck: stuck && pending > 0 }
 }

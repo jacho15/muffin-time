@@ -1,14 +1,11 @@
 import { useEffect } from 'react'
-import { supabase } from '../lib/supabase'
-import * as localDb from '../lib/localDb'
-import type { FocusSession } from '../types/database'
+import type { FocusSession, FocusSessionInsert } from '../types/database'
 import { useSupabaseTable, type MutationOpts } from './useSupabaseTable'
 import { useAuth } from './useAuth'
 import { useToast } from './useToast'
 
 const SESSIONS_UPDATED_EVENT = 'focus-sessions-updated'
 
-const MSG_SAVE = "Couldn't save your changes. Check your connection and try again."
 const MSG_DELETE = "Couldn't delete that. Check your connection and try again."
 
 export function useFocusSessions() {
@@ -19,7 +16,10 @@ export function useFocusSessions() {
     setRows: setSessions,
     loading,
     refetch,
-  } = useSupabaseTable<FocusSession>('focus_sessions', 'start_time', false)
+    create,
+    update,
+    remove,
+  } = useSupabaseTable<FocusSession, FocusSessionInsert>('focus_sessions', 'start_time', false)
 
   useEffect(() => {
     const handler = () => {
@@ -59,29 +59,21 @@ export function useFocusSessions() {
       return newSession
     }
 
+    // Saved locally and queued: no waiting for the network.
     const endTime = new Date(new Date(startTime).getTime() + durationSeconds * 1000).toISOString()
-    const gen = localDb.getGeneration()
-    const { data, error } = await supabase
-      .from('focus_sessions')
-      .insert({
+    try {
+      const row = await create({
         subject_id: subjectId,
         subsection_id: subsectionId,
         start_time: startTime,
         end_time: endTime,
         duration_seconds: durationSeconds,
       })
-      .select()
-      .single()
-    if (error) {
-      pushToast(MSG_SAVE)
-      throw error
-    }
-    if (data) {
-      void localDb.put('focus_sessions', data, gen)
-      setSessions(prev => sortByStartDesc([data, ...prev]))
+      setSessions(prev => sortByStartDesc(prev))
+      return row
+    } finally {
       notifyUpdated()
     }
-    return data
   }
 
   const startSession = async (subjectId: string, subsectionId: string | null = null) => {
@@ -101,22 +93,17 @@ export function useFocusSessions() {
       return newSession
     }
 
-    const gen = localDb.getGeneration()
-    const { data, error } = await supabase
-      .from('focus_sessions')
-      .insert({ subject_id: subjectId, subsection_id: subsectionId, start_time: new Date().toISOString() })
-      .select()
-      .single()
-    if (error) {
-      pushToast(MSG_SAVE)
-      throw error
-    }
-    if (data) {
-      void localDb.put('focus_sessions', data, gen)
-      setSessions(prev => sortByStartDesc([data, ...prev]))
+    try {
+      const row = await create({
+        subject_id: subjectId,
+        subsection_id: subsectionId,
+        start_time: new Date().toISOString(),
+      })
+      setSessions(prev => sortByStartDesc(prev))
+      return row
+    } finally {
       notifyUpdated()
     }
-    return data
   }
 
   const endSession = async (id: string, durationSeconds: number) => {
@@ -130,23 +117,11 @@ export function useFocusSessions() {
       return sessions.find(s => s.id === id) ?? null
     }
 
-    const gen = localDb.getGeneration()
-    const { data, error } = await supabase
-      .from('focus_sessions')
-      .update({ end_time: new Date().toISOString(), duration_seconds: durationSeconds })
-      .eq('id', id)
-      .select()
-      .single()
-    if (error) {
-      pushToast(MSG_SAVE)
-      throw error
-    }
-    if (data) {
-      void localDb.put('focus_sessions', data, gen)
-      setSessions(prev => prev.map(s => (s.id === id ? data : s)))
+    try {
+      return await update(id, { end_time: new Date().toISOString(), duration_seconds: durationSeconds })
+    } finally {
       notifyUpdated()
     }
-    return data
   }
 
   const updateSession = async (id: string, updates: Partial<FocusSession>, opts?: MutationOpts) => {
@@ -156,31 +131,19 @@ export function useFocusSessions() {
       return sessions.find(s => s.id === id) ?? null
     }
 
-    const gen = localDb.getGeneration()
-    const { data, error } = await supabase.from('focus_sessions').update(updates).eq('id', id).select().single()
-    if (error) {
-      if (!opts?.silent) pushToast(MSG_SAVE)
-      throw error
-    }
-    if (data) {
-      void localDb.put('focus_sessions', data, gen)
-      setSessions(prev => prev.map(s => (s.id === id ? data : s)))
+    try {
+      return await update(id, updates, opts)
+    } finally {
       notifyUpdated()
     }
-    return data
   }
 
   const deleteSession = async (id: string) => {
-    setSessions(prev => prev.filter(s => s.id !== id))
-    if (!isGuest) {
-      const gen = localDb.getGeneration()
-      const { error } = await supabase.from('focus_sessions').delete().eq('id', id)
-      if (error) {
-        pushToast(MSG_DELETE)
-        void refetch(true) // failed — restore the row we optimistically removed
-      } else {
-        void localDb.remove('focus_sessions', id, gen)
-      }
+    try {
+      await remove(id, { silent: true })
+    } catch {
+      // The local database could not store it: the table hook put the row back.
+      pushToast(MSG_DELETE)
     }
     notifyUpdated()
   }

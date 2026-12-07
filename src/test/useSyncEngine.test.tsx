@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../lib/syncEngine', () => ({
   startSync: mocks.startSync,
   stopSync: mocks.stopSync,
-  getStatus: () => ({ pending: 0, syncing: false, lastError: null }),
+  getStatus: () => ({ pending: 0, syncing: false, lastError: null, stuck: false, waitingForSignIn: false }),
   subscribe: () => () => {},
 }))
 vi.mock('../hooks/useAuth', () => ({

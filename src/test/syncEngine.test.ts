@@ -4,11 +4,12 @@ import { queryCache } from '../lib/tableCache'
 
 type Call = {
   table: string
-  op: 'upsert' | 'update' | 'delete'
+  op: 'upsert' | 'update' | 'delete' | 'delete_where'
   payload?: Record<string, unknown>
   opts?: { onConflict?: string }
   col?: string
   val?: string
+  filters?: Record<string, string>
 }
 type Result = { error: { message: string; code?: string } | null; status?: number }
 
@@ -52,7 +53,25 @@ vi.mock('../lib/supabase', () => {
         update: (payload: unknown) => ({
           eq: (col: string, val: string) => run({ table, op: 'update', payload, col, val }),
         }),
-        delete: () => ({ eq: (col: string, val: string) => run({ table, op: 'delete', col, val }) }),
+        // delete().eq(...) is a delete by id; a second eq() makes it a delete by filters (delete_where).
+        delete: () => {
+          const filters: Record<string, string> = {}
+          const chain = {
+            eq(col: string, val: string) {
+              filters[col] = val
+              return chain
+            },
+            abortSignal(signal: AbortSignal) {
+              const cols = Object.keys(filters)
+              const call =
+                cols.length === 1
+                  ? { table, op: 'delete', col: cols[0], val: filters[cols[0]] }
+                  : { table, op: 'delete_where', filters: { ...filters } }
+              return run(call).abortSignal(signal)
+            },
+          }
+          return chain
+        },
       }),
     },
   }
@@ -77,6 +96,13 @@ const update = (table: string, id: string, payload: Record<string, unknown>, use
   op: 'update' as const,
   row_id: id,
   payload,
+})
+const delWhere = (table: string, parentType: string, parentId: string, user = 'u1') => ({
+  user_id: user,
+  table,
+  op: 'delete_where' as const,
+  row_id: `${parentType}:${parentId}`,
+  payload: { parent_type: parentType, parent_id: parentId },
 })
 const del = (table: string, id: string, user = 'u1') => ({
   user_id: user,
@@ -178,6 +204,12 @@ describe('syncEngine', () => {
       expect(await shape()).toEqual(['insert:todos:b'])
     })
 
+    it('a delete after a pending upsert keeps the delete: the upsert may have updated a row the server has', async () => {
+      await engine.enqueue({ ...insert('recurrence_exceptions', 'a'), op: 'upsert', on_conflict: 'parent_id' })
+      await engine.enqueue(del('recurrence_exceptions', 'a'))
+      expect(await shape()).toEqual(['delete:recurrence_exceptions:a'])
+    })
+
     it('a delete after pending updates drops the updates and keeps the delete', async () => {
       await engine.enqueue(update('todos', 'a', { title: 'y' }))
       await engine.enqueue(update('events', 'a', { title: 'same id, other table' }))
@@ -197,6 +229,28 @@ describe('syncEngine', () => {
       expect(await shape()).toEqual(['insert:todos:a', 'delete:todos:a'])
     })
 
+    it('never merges a delete_where into other entries and keeps it behind earlier writes', async () => {
+      await engine.enqueue({
+        ...insert('recurrence_exceptions', 'x1', { parent_type: 'todo', parent_id: 'p1' }),
+        op: 'upsert',
+      })
+      await engine.enqueue(delWhere('recurrence_exceptions', 'todo', 'p1'))
+      await engine.enqueue(delWhere('recurrence_exceptions', 'todo', 'p1'))
+      await engine.enqueue(update('recurrence_exceptions', 'x1', { exception_type: 'edited' }))
+      // The update may merge back into the upsert (same row), but the delete_where entries stay as they are.
+      expect((await shape()).filter(s => s.startsWith('delete_where'))).toEqual([
+        'delete_where:recurrence_exceptions:todo:p1',
+        'delete_where:recurrence_exceptions:todo:p1',
+      ])
+      expect((await shape())[0]).toBe('upsert:recurrence_exceptions:x1')
+    })
+
+    it('a delete of a row does not touch a delete_where entry', async () => {
+      await engine.enqueue(delWhere('recurrence_exceptions', 'todo', 'p1'))
+      await engine.enqueue(del('recurrence_exceptions', 'x1'))
+      expect(await shape()).toEqual(['delete_where:recurrence_exceptions:todo:p1', 'delete:recurrence_exceptions:x1'])
+    })
+
     it('treats a stale sending mark as a crashed sender', async () => {
       await engine.enqueue(insert('todos', 'a', { title: 'x' }))
       const [entry] = await outbox()
@@ -206,7 +260,114 @@ describe('syncEngine', () => {
     })
   })
 
+  describe('changing the queue after local removals', () => {
+    it('cancelQueued drops inserts, upserts and updates for the ids, but not deletes, other rows or entries being sent', async () => {
+      await engine.enqueue(insert('focus_sessions', 'a'))
+      await engine.enqueue(update('focus_sessions', 'a', { start_time: 't' })) // merged into the insert
+      await engine.enqueue(insert('focus_sessions', 'b'))
+      await engine.enqueue(insert('focus_sessions', 'c'))
+      await engine.enqueue(insert('todos', 'a'))
+      await engine.enqueue(insert('focus_sessions', 'd'))
+      const sent = (await outbox()).filter(e => e.row_id === 'b' || e.row_id === 'd')
+      for (const e of sent) await localDb.outboxUpdate(e.seq, { sending_at: Date.now() })
+      await engine.enqueue(del('focus_sessions', 'd')) // appended after the sent insert
+      await engine.cancelQueued('u1', 'focus_sessions', ['a', 'b', 'd'])
+      expect(await shape()).toEqual([
+        'insert:focus_sessions:b',
+        'insert:focus_sessions:c',
+        'insert:todos:a',
+        'insert:focus_sessions:d',
+        'delete:focus_sessions:d',
+      ])
+    })
+
+    it('cancelQueued also drops writes that point at a removed parent, even for rows it was not told about', async () => {
+      await engine.enqueue(insert('focus_sessions', 's1', { subject_id: 'subj' }))
+      await engine.enqueue(insert('focus_sessions', 's2', { subject_id: 'other' }))
+      await engine.cancelQueued('u1', 'focus_sessions', [], { column: 'subject_id', value: 'subj' })
+      expect(await shape()).toEqual(['insert:focus_sessions:s2'])
+    })
+
+    it('nullQueuedReference sets the column to null in queued writes that name the value', async () => {
+      await engine.enqueue(insert('focus_sessions', 's1', { subsection_id: 'sub1', start_time: 't' }))
+      await engine.enqueue(update('focus_sessions', 's9', { subsection_id: 'sub1' }))
+      await engine.enqueue(insert('focus_sessions', 's2', { subsection_id: 'sub2' }))
+      await engine.nullQueuedReference('u1', 'focus_sessions', 'subsection_id', 'sub1')
+      expect((await outbox()).map(e => e.payload.subsection_id)).toEqual([null, null, 'sub2'])
+      expect((await outbox())[0].payload.start_time).toBe('t')
+    })
+
+    it('nullQueuedReference leaves an entry that is being sent alone', async () => {
+      await engine.enqueue(insert('focus_sessions', 's1', { subsection_id: 'sub1' }))
+      const [entry] = await outbox()
+      await localDb.outboxUpdate(entry.seq, { sending_at: Date.now() })
+      await engine.nullQueuedReference('u1', 'focus_sessions', 'subsection_id', 'sub1')
+      expect((await outbox())[0].payload.subsection_id).toBe('sub1')
+    })
+  })
+
   describe('sending', () => {
+    it('sends a delete_where as a delete filtered by parent, after the writes queued before it', async () => {
+      await engine.enqueue({
+        ...insert('recurrence_exceptions', 'x1', { parent_type: 'todo', parent_id: 'p1' }),
+        op: 'upsert',
+      })
+      await engine.enqueue(delWhere('recurrence_exceptions', 'todo', 'p1'))
+      engine.startSync('u1')
+      await until(() => calls().length === 2)
+      await idle()
+      expect(calls().map(c => c.op)).toEqual(['upsert', 'delete_where'])
+      expect(calls()[1]).toEqual({
+        table: 'recurrence_exceptions',
+        op: 'delete_where',
+        filters: { parent_type: 'todo', parent_id: 'p1' },
+      })
+      expect(await outbox()).toEqual([])
+    })
+
+    it('refuses to send a delete_where without both filters (it would delete everything)', async () => {
+      const failed = vi.fn()
+      onFailed(failed)
+      await engine.enqueue({ ...delWhere('recurrence_exceptions', 'todo', 'p1'), payload: { parent_type: 'todo' } })
+      engine.startSync('u1')
+      await idle()
+      await until(() => failed.mock.calls.length === 1)
+      expect(calls()).toEqual([])
+      expect(await outbox()).toEqual([])
+    })
+
+    it('keeps a delete_where on a network failure and resumes it on the next start', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      mocks.respond = () => NETWORK
+      await engine.enqueue(delWhere('recurrence_exceptions', 'todo', 'p1'))
+      engine.startSync('u1')
+      await until(() => calls().length === 1 && !engine.getStatus().syncing)
+      const [entry] = await outbox()
+      expect(entry).toMatchObject({ op: 'delete_where', attempts: 0 })
+      expect(entry.claim).toBeUndefined()
+
+      engine.stopSync()
+      mocks.respond = () => OK
+      engine.startSync('u1')
+      await until(() => calls().length === 2)
+      await idle()
+      expect(await outbox()).toEqual([])
+    })
+
+    it('drops a refused delete_where and emits failed, then goes on', async () => {
+      mocks.respond = call =>
+        (call as Call).op === 'delete_where' ? { error: { message: 'rls', code: '42501' }, status: 403 } : OK
+      const failed = vi.fn()
+      onFailed(failed)
+      await engine.enqueue(delWhere('recurrence_exceptions', 'todo', 'p1'))
+      await engine.enqueue(insert('todos', 't1'))
+      engine.startSync('u1')
+      await until(() => calls().length === 2)
+      await idle()
+      expect(failed).toHaveBeenCalledWith({ table: 'recurrence_exceptions', rowId: 'todo:p1', message: 'rls' })
+      expect(await outbox()).toEqual([])
+    })
+
     it('sends strictly in order: calendar before the event inside it', async () => {
       await engine.enqueue(insert('calendars', 'c1', { name: 'Cal' }))
       await engine.enqueue(insert('events', 'e1', { calendar_id: 'c1' }))
@@ -682,6 +843,118 @@ describe('syncEngine', () => {
     })
   })
 
+  describe('stuck status', () => {
+    const fakeClock = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+
+    it('lost connections are not stuck right away, but become stuck after 60s while the browser is online', async () => {
+      fakeClock()
+      mocks.respond = () => NETWORK
+      await engine.enqueue(insert('todos', 'a'))
+      engine.startSync('u1')
+      await until(() => calls().length === 1 && !engine.getStatus().syncing)
+      expect(engine.getStatus()).toMatchObject({ lastError: expect.stringMatching(/fetch/i), stuck: false })
+
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(engine.getStatus().stuck).toBe(false)
+      await vi.advanceTimersByTimeAsync(31_000)
+      expect(engine.getStatus().stuck).toBe(true)
+
+      // Sending works again: nothing is stuck any more.
+      mocks.respond = () => OK
+      await vi.advanceTimersByTimeAsync(60_000)
+      await until(() => !engine.getStatus().syncing && engine.getStatus().pending === 0)
+      expect(engine.getStatus()).toMatchObject({ stuck: false, lastError: null })
+    })
+
+    it('an offline browser is never stuck, however long it lasts', async () => {
+      fakeClock()
+      vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+      mocks.respond = () => NETWORK
+      await engine.enqueue(insert('todos', 'a'))
+      engine.startSync('u1')
+      await until(() => calls().length === 1 && !engine.getStatus().syncing)
+      await vi.advanceTimersByTimeAsync(5 * 60_000)
+      expect(engine.getStatus().stuck).toBe(false)
+    })
+
+    it('coming back online starts a fresh count', async () => {
+      fakeClock()
+      mocks.respond = () => NETWORK
+      await engine.enqueue(insert('todos', 'a'))
+      engine.startSync('u1')
+      await until(() => calls().length === 1 && !engine.getStatus().syncing)
+      await vi.advanceTimersByTimeAsync(50_000)
+      window.dispatchEvent(new Event('online'))
+      await until(() => !engine.getStatus().syncing)
+      await vi.advanceTimersByTimeAsync(20_000)
+      // 70s since the first failure, but only 20s since the connection came back.
+      expect(engine.getStatus().stuck).toBe(false)
+    })
+
+    it('is stuck once the same entry got 3 server-answered failures', async () => {
+      fakeClock()
+      mocks.respond = () => ({ error: { message: 'boom' }, status: 503 })
+      await engine.enqueue(insert('todos', 'a'))
+      engine.startSync('u1')
+      await until(() => calls().length === 1 && !engine.getStatus().syncing)
+      expect(engine.getStatus().stuck).toBe(false)
+      await vi.advanceTimersByTimeAsync(1000)
+      await until(() => calls().length === 2 && !engine.getStatus().syncing)
+      expect(engine.getStatus().stuck).toBe(false)
+      await vi.advanceTimersByTimeAsync(2000)
+      await until(() => calls().length === 3 && !engine.getStatus().syncing)
+      expect(engine.getStatus().stuck).toBe(true)
+    })
+
+    it('waiting for a session is flagged as such and is not stuck, even after minutes', async () => {
+      fakeClock()
+      mocks.getSession = () => Promise.resolve({ data: { session: null } })
+      await engine.enqueue(insert('todos', 'a'))
+      engine.startSync('u1')
+      await until(() => mocks.sessionCalls >= 1 && !engine.getStatus().syncing)
+      expect(engine.getStatus()).toMatchObject({
+        waitingForSignIn: true,
+        stuck: false,
+        lastError: 'Waiting for sign-in',
+      })
+      await vi.advanceTimersByTimeAsync(5 * 60_000)
+      expect(engine.getStatus()).toMatchObject({ waitingForSignIn: true, stuck: false })
+
+      mocks.getSession = () => Promise.resolve({ data: { session: { user: { id: 'u1' } } } })
+      window.dispatchEvent(new Event('online'))
+      await until(() => calls().length === 1)
+      await until(() => !engine.getStatus().syncing)
+      expect(engine.getStatus()).toMatchObject({ waitingForSignIn: false, stuck: false, lastError: null })
+    })
+
+    it('a permanently refused write is dropped and does not leave the queue stuck', async () => {
+      fakeClock()
+      mocks.respond = call => {
+        const c = call as Call
+        if (c.table === 'events') return { error: { message: 'rls' }, status: 403 }
+        return { error: { message: 'boom' }, status: 503 }
+      }
+      await engine.enqueue(insert('events', 'e1'))
+      engine.startSync('u1')
+      await until(() => calls().length === 1 && !engine.getStatus().syncing)
+      expect(await outbox()).toEqual([])
+      expect(engine.getStatus()).toMatchObject({ stuck: false, lastError: null, pending: 0 })
+    })
+
+    it('stopSync clears stuck', async () => {
+      fakeClock()
+      mocks.respond = () => ({ error: { message: 'boom' }, status: 503 })
+      await engine.enqueue(insert('todos', 'a'))
+      engine.startSync('u1')
+      await vi.advanceTimersByTimeAsync(0)
+      await until(() => calls().length === 1 && !engine.getStatus().syncing)
+      await vi.advanceTimersByTimeAsync(61_000)
+      await until(() => engine.getStatus().stuck)
+      engine.stopSync()
+      expect(engine.getStatus().stuck).toBe(false)
+    })
+  })
+
   describe('events and status', () => {
     it('reports the table as synced once its writes are all sent', async () => {
       const synced = vi.fn()
@@ -729,7 +1002,13 @@ describe('syncEngine', () => {
       await until(() => calls().length === 1)
       await idle()
       expect(seen).toContain('1/true')
-      expect(engine.getStatus()).toEqual({ pending: 0, syncing: false, lastError: null })
+      expect(engine.getStatus()).toEqual({
+        pending: 0,
+        syncing: false,
+        lastError: null,
+        stuck: false,
+        waitingForSignIn: false,
+      })
     })
 
     it('rejects enqueue when the local database is unavailable', async () => {

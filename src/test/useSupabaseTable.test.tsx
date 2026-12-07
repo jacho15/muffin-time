@@ -300,15 +300,50 @@ describe('useSupabaseTable with a local database', () => {
       expect(await outbox()).toEqual([{ op: 'update', id: 'a', payload: { title: 'renamed' } }])
     })
 
-    it('update of an unknown row throws and toasts unless silent', async () => {
+    it('update of a row this device does not have still queues the update by id, with no toast and no local row', async () => {
       const { result } = renderTable()
       await waitFor(() => expect(result.current.loading).toBe(false))
       await act(async () => {
-        await expect(result.current.update('nope', { title: 'x' })).rejects.toThrow()
-        await expect(result.current.update('nope', { title: 'x' }, { silent: true })).rejects.toThrow()
+        await result.current.update('nope', { title: 'x' })
+        await result.current.update('nope2', { title: 'y' }, { silent: true })
       })
-      expect(mocks.pushToast).toHaveBeenCalledTimes(1)
-      expect(await outbox()).toEqual([])
+      expect(mocks.pushToast).not.toHaveBeenCalled()
+      expect(await outbox()).toEqual([
+        { op: 'update', id: 'nope', payload: { title: 'x' } },
+        { op: 'update', id: 'nope2', payload: { title: 'y' } },
+      ])
+      expect(result.current.rows).toEqual([])
+      expect(await stored()).toEqual([])
+    })
+
+    it('update finds a row only the local database has, and writes it back before queuing', async () => {
+      await localDb.put('todos', todo('a', 1))
+      mocks.selectResult = () => new Promise(() => {})
+      const { result } = renderTable()
+      await waitFor(() => expect(result.current.loading).toBe(false))
+      // Not in the shared cache: drop it so the update has to read the local copy.
+      clearTableCache()
+      const other = renderTable()
+      await act(async () => {
+        await other.result.current.update('a', { title: 'renamed' })
+      })
+      expect(await stored()).toEqual(['a:renamed'])
+      expect(await outbox()).toEqual([{ op: 'update', id: 'a', payload: { title: 'renamed' } }])
+    })
+
+    it('update does not bring back a row that was deleted while it read the local copy', async () => {
+      await localDb.put('todos', todo('a', 1))
+      mocks.selectResult = () => new Promise(() => {})
+      const { result } = renderTable()
+      await waitFor(() => expect(result.current.rows.map(r => r.id)).toEqual(['a']))
+      clearTableCache()
+      const other = renderTable()
+      await act(async () => {
+        const updating = other.result.current.update('a', { title: 'late' })
+        await result.current.remove('a')
+        await updating
+      })
+      expect(await stored()).toEqual([])
     })
 
     it('remove drops the row locally and queues a delete; deleting a never-sent row queues nothing', async () => {
@@ -374,6 +409,31 @@ describe('useSupabaseTable with a local database', () => {
     })
   })
 
+  it('names focus sessions and recurring-event changes in the undone toast', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    mocks.writeResult = () => Promise.resolve({ error: { message: 'rls', code: '42501' }, status: 403 })
+    syncEngine.startSync('u1')
+    const { result } = renderHook(() => useSupabaseTable<{ id: string }>('focus_sessions', 'start_time', false))
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    await act(async () => {
+      await result.current.create({ id: 'f1' })
+    })
+    await waitFor(() =>
+      expect(mocks.pushToast).toHaveBeenCalledWith("Couldn't save a change to your focus session, so it was undone."),
+    )
+    mocks.pushToast.mockReset()
+    const exc = renderHook(() => useSupabaseTable<{ id: string }>('recurrence_exceptions', 'exception_date'))
+    await waitFor(() => expect(exc.result.current.loading).toBe(false))
+    await act(async () => {
+      await exc.result.current.create({ id: 'r1' })
+    })
+    await waitFor(() =>
+      expect(mocks.pushToast).toHaveBeenCalledWith(
+        "Couldn't save a change to your recurring-event change, so it was undone.",
+      ),
+    )
+  })
+
   describe('network answers versus local edits', () => {
     it('discards a fetch that was in flight while a local change was made', async () => {
       await localDb.put('todos', todo('a', 1))
@@ -432,6 +492,24 @@ describe('useSupabaseTable with a local database', () => {
       expect(result.current.rows.map(r => r.id)).toEqual(['a'])
       expect((await localDb.getAll('todos', 'u1')).length).toBe(1)
     })
+  })
+
+  it('upsert works in guest mode: by composite key in memory, no queue and no sign-in', async () => {
+    mocks.user = null
+    mocks.isGuest = true
+    const { result } = renderHook(() => useSupabaseTable<Todo & { day: string }>('todos', 'position', true))
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    let first!: Todo & { day: string }
+    await act(async () => {
+      first = await result.current.upsert({ title: 'a', day: 'd1' } as never, 'day')
+      await result.current.upsert({ title: 'b', day: 'd2' } as never, 'day')
+      await result.current.upsert({ title: 'a2', day: 'd1' } as never, 'day')
+    })
+    expect(result.current.rows.map(r => `${r.id === first.id ? 'first' : 'other'}:${r.title}`)).toEqual([
+      'first:a2',
+      'other:b',
+    ])
+    expect(await localDb.outboxCount('u1')).toBe(0)
   })
 
   it('never touches the local database in guest mode', async () => {

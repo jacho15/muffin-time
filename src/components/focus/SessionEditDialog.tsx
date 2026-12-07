@@ -10,7 +10,7 @@ interface SessionEditDialogProps {
   subjects: Subject[]
   subsections: Subsection[]
   onClose: () => void
-  onSave: (id: string, updates: Partial<FocusSession>, opts?: MutationOpts) => Promise<void>
+  onSave: (id: string, updates: Partial<FocusSession>, opts?: MutationOpts) => Promise<unknown>
 }
 
 function toLocalDateTimeInput(iso: string): string {

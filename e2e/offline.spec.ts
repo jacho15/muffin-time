@@ -371,3 +371,116 @@ test('writes made offline show at once, survive a reload and reach Supabase when
   await expect(page.getByText('Renamed offline').first()).toBeVisible()
   await expect(page.getByText('Delete me offline')).toHaveCount(0)
 })
+
+test('a subject and a session made offline show at once, survive a reload and reach Supabase in order', async ({
+  page,
+  context,
+}) => {
+  const data = fixtures()
+  const base = { user_id: USER_ID, created_at: '2026-01-01T00:00:00Z' }
+  let blocked = false
+  const sent: SentWrite[] = []
+
+  // The same tiny fake PostgREST as above: reads return `data`, writes change it and are recorded.
+  await context.route(`${SUPABASE_URL}/**`, route => {
+    const request = route.request()
+    const cors = {
+      'access-control-allow-origin': '*',
+      'access-control-allow-headers': request.headers()['access-control-request-headers'] ?? '*',
+      'access-control-allow-methods': '*',
+    }
+    if (blocked) return route.abort('internetdisconnected')
+    const method = request.method()
+    if (method === 'OPTIONS') return route.fulfill({ status: 204, headers: cors })
+    const { pathname, searchParams, search } = new URL(request.url())
+    const table = pathname.match(/^\/rest\/v1\/(\w+)$/)?.[1]
+    if (table && method === 'GET') return route.fulfill({ json: data[table] ?? [], headers: cors })
+    if (table) {
+      const body = request.postDataJSON() as Record<string, unknown> | null
+      sent.push({ method, pathname, search, body })
+      const rows = (data[table] ??= []) as Record<string, unknown>[]
+      const id = searchParams.get('id')?.replace(/^eq\./, '')
+      if (method === 'POST' && body) {
+        for (const row of [body].flat() as Record<string, unknown>[]) {
+          const existing = rows.find(r => r.id === row.id)
+          if (existing) Object.assign(existing, row)
+          else rows.push({ ...base, ...row })
+        }
+      } else if (method === 'PATCH' && body) {
+        Object.assign(rows.find(r => r.id === id) ?? {}, body)
+      } else if (method === 'DELETE') {
+        data[table] = rows.filter(r => r.id !== id)
+      }
+      return route.fulfill({ status: method === 'POST' ? 201 : 204, headers: cors })
+    }
+    if (pathname === '/auth/v1/user') return route.fulfill({ json: USER, headers: cors })
+    return route.fulfill({ json: {}, headers: cors })
+  })
+
+  await context.addInitScript(
+    ([key, value]) => {
+      if (!sessionStorage.getItem('e2e-seeded')) {
+        localStorage.setItem(key, value)
+        sessionStorage.setItem('e2e-seeded', '1')
+      }
+    },
+    [AUTH_STORAGE_KEY, JSON.stringify(fakeSession(Math.floor(Date.now() / 1000) + 3600))],
+  )
+
+  // The indicator is a polite live region; other status regions (update prompt) are not about syncing.
+  const indicator = page.getByRole('status').filter({ hasText: /offline|syncing|sync problem/i })
+  const recentSessions = page.locator('.glass-panel', { hasText: 'Recent Sessions' })
+
+  // Online first: load the focus screen so the local copy and the service worker are ready.
+  await page.goto('/focus')
+  await expect(page.getByText('Organic Chemistry').first()).toBeVisible()
+  await page.evaluate(() => navigator.serviceWorker.ready)
+  await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true)
+  await expect.poll(() => localRowCount(page, 'subjects')).toBe(2)
+  await expect(indicator).toHaveCount(0)
+
+  blocked = true
+  await context.setOffline(true)
+  await expect(indicator).toHaveText(/^Offline$/)
+
+  // Create a subject and log a manual session on it, both with no network.
+  await page.getByRole('button', { name: 'Add subject' }).click()
+  await page.getByPlaceholder('Subject name').fill('Offline Physics')
+  await page.getByPlaceholder('Subject name').press('Enter')
+  await expect(page.getByText('Offline Physics').first()).toBeVisible()
+
+  await page.getByTitle('Drag to reorder, click to select').filter({ hasText: 'Offline Physics' }).click()
+  await page.getByRole('button', { name: 'Add session' }).click()
+  await page.getByRole('button', { name: 'Add Session', exact: true }).click()
+  await expect(recentSessions).toContainText('Offline Physics')
+  await expect(recentSessions).toContainText('60m')
+
+  await expect(indicator).toHaveText('Offline · 2 changes waiting')
+  const queued = await localRows<OutboxRow>(page, 'outbox')
+  expect(queued.map(e => `${e.op}:${e.table}`)).toEqual(['insert:subjects', 'insert:focus_sessions'])
+  const subjectId = queued[0].row_id
+  const sessionId = queued[1].row_id
+  expect(queued[1].payload).toMatchObject({ id: sessionId, user_id: USER_ID, subject_id: subjectId })
+
+  // Reload while still offline: both are still there, nothing was sent.
+  await page.reload()
+  await expect(page.getByText('Offline Physics').first()).toBeVisible()
+  await expect(recentSessions).toContainText('Offline Physics')
+  await expect(indicator).toHaveText('Offline · 2 changes waiting')
+  await expect(page.getByText(/was undone|couldn't save/i)).toHaveCount(0)
+  expect(sent).toEqual([])
+
+  // Back online: the subject goes first, then the session that points at it, and the indicator goes away.
+  blocked = false
+  await context.setOffline(false)
+  await expect.poll(() => sent.length).toBe(2)
+  const [subjectWrite, sessionWrite] = sent
+  expect(subjectWrite).toMatchObject({ method: 'POST', pathname: '/rest/v1/subjects' })
+  expect(subjectWrite.body).toMatchObject({ id: subjectId, user_id: USER_ID, name: 'Offline Physics' })
+  expect(sessionWrite).toMatchObject({ method: 'POST', pathname: '/rest/v1/focus_sessions' })
+  expect(sessionWrite.body).toMatchObject({ id: sessionId, subject_id: subjectId, duration_seconds: 3600 })
+  await expect.poll(() => localRows(page, 'outbox')).toHaveLength(0)
+  await expect(indicator).toHaveCount(0)
+  await expect(page.getByText('Offline Physics').first()).toBeVisible()
+  await expect(recentSessions).toContainText('Offline Physics')
+})

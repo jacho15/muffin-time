@@ -22,6 +22,9 @@ const TABLE_LABELS: Record<string, string> = {
   expenses: 'expense',
   workout_logs: 'workout',
   period_logs: 'period log',
+  focus_sessions: 'focus session',
+  recurrence_exceptions: 'recurring-event change',
+  user_settings: 'setting',
 }
 const MSG_UNDONE = (table: string) =>
   `Couldn't save a change to your ${TABLE_LABELS[table] ?? 'data'}, so it was undone.`
@@ -67,7 +70,13 @@ export const TABLE_DEFAULTS: Record<string, Record<string, unknown>> = {
 // A fetch that started before the count changed is stale and must not overwrite local rows.
 const tableVersions = new Map<string, number>()
 const tableVersion = (table: string) => tableVersions.get(table) ?? 0
-const bumpTableVersion = (table: string) => tableVersions.set(table, tableVersion(table) + 1)
+export const bumpTableVersion = (table: string) => tableVersions.set(table, tableVersion(table) + 1)
+
+// Code that changes a table's shared cache outside a hook instance (a cascade) tells the
+// mounted instances to read it again.
+const TABLE_CHANGED_EVENT = 'muffin:table-changed'
+export const notifyTableChanged = (table: string) =>
+  window.dispatchEvent(new CustomEvent(TABLE_CHANGED_EVENT, { detail: table }))
 
 // Several mounted hooks hear about the same failed batch: toast it once.
 const TOAST_WINDOW_MS = 3000
@@ -235,6 +244,15 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
     refetch()
   }, [refetch])
 
+  // Another part of the app changed this table's shared cache: show it.
+  useEffect(() => {
+    const handler = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === table) void refetch()
+    }
+    window.addEventListener(TABLE_CHANGED_EVENT, handler)
+    return () => window.removeEventListener(TABLE_CHANGED_EVENT, handler)
+  }, [table, refetch])
+
   // Refresh from the server when the connection returns.
   useEffect(() => {
     if (isGuest || !user) return
@@ -273,7 +291,7 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
   // Local-first: change state, the shared cache and IndexedDB now, queue the server call,
   // and return without waiting for the network. The sync engine sends it later.
   const queueWrite = async (
-    entry: Pick<syncEngine.EnqueueInput, 'op' | 'row_id' | 'payload'>,
+    entry: Pick<syncEngine.EnqueueInput, 'op' | 'row_id' | 'payload' | 'on_conflict'>,
     undo: () => void,
     opts?: MutationOpts,
   ) => {
@@ -319,6 +337,62 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
     return row
   }
 
+  /** Insert, or update the local row that has the same values in the `onConflict` columns
+   *  (comma-separated, as in Supabase). The existing row's id is reused, so the server
+   *  upsert lands on the same row. */
+  const upsert = async (values: Insert, onConflict: string, opts?: MutationOpts) => {
+    const given = withoutUndefined(values as object)
+    const columns = onConflict.split(',')
+    const existing = ((queryCache.get(queryKey) as Row[] | undefined) ?? rowsRef.current).find(r =>
+      columns.every(c => (r as Record<string, unknown>)[c] === given[c]),
+    )
+    if (isGuest) {
+      // Memory only, like the other guest writes: no queue and no sign-in.
+      const guestRow = {
+        ...TABLE_DEFAULTS[table],
+        ...existing,
+        ...given,
+        id: existing?.id ?? (given.id as string | undefined) ?? crypto.randomUUID(),
+        created_at:
+          ((existing as Record<string, unknown> | undefined)?.created_at as string | undefined) ??
+          (given.created_at as string | undefined) ??
+          new Date().toISOString(),
+      } as unknown as Row
+      setRowsAndCache(prev =>
+        prev.some(r => r.id === guestRow.id)
+          ? prev.map(r => (r.id === guestRow.id ? guestRow : r))
+          : [...prev, guestRow],
+      )
+      return guestRow
+    }
+    if (!user) throw new Error('Not signed in')
+
+    const gen = localDb.getGeneration()
+    const id = existing?.id ?? (given.id as string | undefined) ?? crypto.randomUUID()
+    const created_at =
+      ((existing as Record<string, unknown> | undefined)?.created_at as string | undefined) ??
+      (given.created_at as string | undefined) ??
+      new Date().toISOString()
+    const payload = { ...given, id, user_id: user.id, created_at }
+    const row = { ...TABLE_DEFAULTS[table], ...existing, ...payload } as unknown as Row
+
+    bumpTableVersion(table)
+    setRowsAndCache(prev => (prev.some(r => r.id === id) ? prev.map(r => (r.id === id ? row : r)) : [...prev, row]))
+    void localDb.put(table, row, gen)
+    await queueWrite(
+      { op: 'upsert', row_id: id, payload, on_conflict: onConflict },
+      () => {
+        setRowsAndCache(prev =>
+          existing ? prev.map(r => (r.id === id ? existing : r)) : prev.filter(r => r.id !== id),
+        )
+        if (existing) void localDb.put(table, existing, gen)
+        else void localDb.remove(table, id, gen)
+      },
+      opts,
+    )
+    return row
+  }
+
   const update = async (id: string, updates: Partial<Insert>, opts?: MutationOpts) => {
     if (isGuest) {
       const updated = { ...rows.find(r => r.id === id)!, ...updates } as Row
@@ -327,21 +401,35 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
     }
     if (!user) throw new Error('Not signed in')
 
-    const current = ((queryCache.get(queryKey) as Row[] | undefined) ?? rowsRef.current).find(r => r.id === id)
+    const inMemory = () => ((queryCache.get(queryKey) as Row[] | undefined) ?? rowsRef.current).find(r => r.id === id)
+    let current = inMemory()
+    let fromLocalCopy = false
+    // Not loaded in this tab yet (e.g. a timer restored after a reload): the local copy has it.
     if (!current) {
-      if (!opts?.silent) pushToast(MSG_SAVE)
-      throw new Error(`${table}: row ${id} not found`)
+      const version = tableVersion(table)
+      current = (await localDb.getAll<Row>(table, user.id)).find(r => r.id === id)
+      fromLocalCopy = true
+      // A local change (maybe a delete of this row) landed during the read: trust the memory copy instead.
+      if (tableVersion(table) !== version) current = inMemory()
     }
     const gen = localDb.getGeneration()
     const payload = withoutUndefined(updates as object)
-    const updated = { ...current, ...payload } as Row
+    // No local row at all (wiped by a sign-in, or no local database): the server still has the row,
+    // and an update by id is harmless if it does not. Queue it and skip the local copy.
+    const updated = { ...current, id, ...payload } as Row
 
     bumpTableVersion(table)
-    setRowsAndCache(prev => prev.map(r => (r.id === id ? updated : r)))
-    void localDb.put(table, updated, gen)
+    if (current) {
+      setRowsAndCache(prev => prev.map(r => (r.id === id ? updated : r)))
+      // A row read from the local copy is written back before queuing, so a later delete cannot be overtaken.
+      const written = localDb.put(table, updated, gen)
+      if (fromLocalCopy) await written
+      else void written
+    }
     await queueWrite(
       { op: 'update', row_id: id, payload },
       () => {
+        if (!current) return
         setRowsAndCache(prev => prev.map(r => (r.id === id ? current : r)))
         void localDb.put(table, current, gen)
       },
@@ -374,5 +462,44 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
     )
   }
 
-  return { rows, setRows: setRowsAndCache, loading, refetch, create, update, remove }
+  /** Deletes every row whose `parent_type` and `parent_id` match, including rows this tab never loaded
+   *  (the server does the match). Rows known here (shared cache and local database) disappear now and
+   *  their queued writes are dropped; the delete is queued behind everything already waiting. */
+  const removeWhere = async (match: { parent_type: string; parent_id: string }, opts?: MutationOpts) => {
+    const matches = (r: Row) =>
+      Object.entries(match).every(([column, value]) => (r as Record<string, unknown>)[column] === value)
+    if (isGuest) {
+      setRowsAndCache(prev => prev.filter(r => !matches(r)))
+      return
+    }
+    if (!user) throw new Error('Not signed in')
+
+    const gen = localDb.getGeneration()
+    bumpTableVersion(table)
+    // Read the shared cache and the local database, not render state: either may hold rows the other lacks.
+    const known = new Map<string, Row>()
+    for (const r of await localDb.getAll<Row>(table, user.id)) if (matches(r)) known.set(r.id, r)
+    for (const r of (queryCache.get(queryKey) as Row[] | undefined) ?? rowsRef.current)
+      if (matches(r)) known.set(r.id, r)
+    const removed = Array.from(known.values())
+
+    bumpTableVersion(table)
+    setRowsAndCache(prev => prev.filter(r => !matches(r)))
+    await Promise.all(removed.map(r => localDb.remove(table, r.id, gen)))
+    await syncEngine.cancelQueued(
+      user.id,
+      table,
+      removed.map(r => r.id),
+    )
+    await queueWrite(
+      { op: 'delete_where', row_id: `${match.parent_type}:${match.parent_id}`, payload: match },
+      () => {
+        setRowsAndCache(prev => [...prev, ...removed])
+        void localDb.putMany(table, removed, gen)
+      },
+      opts,
+    )
+  }
+
+  return { rows, setRows: setRowsAndCache, loading, refetch, create, upsert, update, remove, removeWhere }
 }

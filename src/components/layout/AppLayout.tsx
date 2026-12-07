@@ -1,6 +1,7 @@
 import { lazy, Suspense } from 'react'
 import { Outlet } from 'react-router-dom'
 import Sidebar from './Sidebar'
+import SyncStatus from './SyncStatus'
 
 const FloatingTimer = lazy(() => import('../focus/FloatingTimer'))
 
@@ -8,6 +9,7 @@ export default function AppLayout() {
   return (
     <div className="flex h-screen bg-void overflow-hidden">
       <Sidebar />
+      <SyncStatus />
       <Suspense fallback={null}>
         <FloatingTimer />
       </Suspense>

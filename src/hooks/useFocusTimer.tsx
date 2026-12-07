@@ -674,11 +674,17 @@ export function FocusTimerProvider({ children }: { children: ReactNode }) {
     const age = Date.now() - snap.closedAt
     if (age > SNAPSHOT_MAX_AGE_MS) {
       // Past the grace window — auto-finalize the session as of when the tab closed.
-      void updateSessionRef.current(snap.sessionId, {
-        end_time: new Date(snap.closedAt).toISOString(),
-        duration_seconds: snap.elapsed,
-      })
-      clearFocusSnapshot()
+      // Queued by id even when this device has no copy of the row. If it cannot be queued, the
+      // table hook has already told the user; the snapshot stays so the next load tries again.
+      updateSessionRef
+        .current(snap.sessionId, {
+          end_time: new Date(snap.closedAt).toISOString(),
+          duration_seconds: snap.elapsed,
+        })
+        .then(
+          () => clearFocusSnapshot(),
+          () => {},
+        )
       return
     }
 

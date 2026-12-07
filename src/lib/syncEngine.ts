@@ -15,6 +15,10 @@ export interface SyncStatus {
   pending: number
   syncing: boolean
   lastError: string | null
+  /** Sending keeps failing for a reason other than a lost connection or a missing session. */
+  stuck: boolean
+  /** Writes are queued but there is no session for this user yet. */
+  waitingForSignIn: boolean
 }
 
 export interface SyncFailure {
@@ -34,6 +38,10 @@ const SEND_TIMEOUT_MS = 30_000
 const SENDING_TTL_MS = 120_000
 // Server-answered retryable errors (5xx, 408, 429) allowed per entry before it is dropped.
 const MAX_ATTEMPTS = 8
+// The status counts as stuck after this many server-answered failures of one entry,
+// or when failures go on this long while the browser is online.
+const STUCK_ATTEMPTS = 3
+const STUCK_AFTER_MS = 60_000
 
 const isSending = (entry: OutboxEntry, now: number) =>
   entry.sending_at !== undefined && now - entry.sending_at < SENDING_TTL_MS
@@ -43,6 +51,8 @@ const isInsertLike = (entry: OutboxEntry) => entry.op === 'insert' || entry.op =
  *  a new entry is appended after them instead. */
 export function planEnqueue(entries: OutboxEntry[], input: EnqueueInput, now = Date.now()): OutboxPlan {
   const fresh = { ...input, created_at: new Date(now).toISOString(), attempts: 0 }
+  // Never merged with anything: it keeps its place in the queue, behind the writes it must follow.
+  if (input.op === 'delete_where') return { add: fresh }
   const sameRow = entries.filter(e => e.table === input.table && e.row_id === input.row_id)
 
   if (input.op === 'update') {
@@ -62,8 +72,9 @@ export function planEnqueue(entries: OutboxEntry[], input: EnqueueInput, now = D
   } else if (input.op === 'delete') {
     const idle = sameRow.filter(e => !isSending(e, now))
     const someSent = idle.length !== sameRow.length
-    // The row never reached the server: send nothing at all.
-    if (!someSent && idle.some(isInsertLike)) return { remove: idle.map(e => e.seq) }
+    // The row never reached the server: send nothing at all. Only a plain insert proves
+    // that: an upsert keyed on other columns may update a row the server already has.
+    if (!someSent && idle.some(e => e.op === 'insert')) return { remove: idle.map(e => e.seq) }
     return { remove: idle.filter(e => e.op !== 'delete').map(e => e.seq), add: fresh }
   }
   return { add: fresh }
@@ -102,6 +113,13 @@ async function send(entry: OutboxEntry): Promise<SendResult> {
         .update(entry.payload as never)
         .eq('id', entry.row_id)
         .abortSignal(signal)
+    } else if (entry.op === 'delete_where') {
+      const { parent_type, parent_id } = entry.payload
+      // Without both filters this would delete every row the user can see: refuse it instead.
+      if (typeof parent_type !== 'string' || typeof parent_id !== 'string') {
+        return { error: { message: 'Invalid delete_where entry' }, status: 400 }
+      }
+      result = await query.delete().eq('parent_type', parent_type).eq('parent_id', parent_id).abortSignal(signal)
     } else {
       result = await query.delete().eq('id', entry.row_id).abortSignal(signal)
     }
@@ -123,16 +141,58 @@ let enqueueChain: Promise<unknown> = Promise.resolve()
 // Tables with writes this tab made or sent since their last "synced" notice.
 const touchedTables = new Set<string>()
 
-let status: SyncStatus = { pending: 0, syncing: false, lastError: null }
+let status: SyncStatus = { pending: 0, syncing: false, lastError: null, stuck: false, waitingForSignIn: false }
+// When the current run of failed sends began (ms), and the timer that marks it stuck.
+let failingSince: number | null = null
+let stuckTimer: ReturnType<typeof setTimeout> | null = null
 const statusListeners = new Set<() => void>()
 const syncedListeners = new Map<string, Set<(userId: string) => void>>()
 const failedListeners = new Set<(failure: SyncFailure) => void>()
 
 function setStatus(patch: Partial<SyncStatus>) {
   const next = { ...status, ...patch }
-  if (next.pending === status.pending && next.syncing === status.syncing && next.lastError === status.lastError) return
+  if (
+    next.pending === status.pending &&
+    next.syncing === status.syncing &&
+    next.lastError === status.lastError &&
+    next.stuck === status.stuck &&
+    next.waitingForSignIn === status.waitingForSignIn
+  ) {
+    return
+  }
   status = next
   for (const listener of Array.from(statusListeners)) listener()
+}
+
+function clearStuckTimer() {
+  if (stuckTimer) clearTimeout(stuckTimer)
+  stuckTimer = null
+}
+
+/** A send failed for a reason that may last. `attempts` is the entry's count of server-answered failures. */
+function noteFailure(message: string, attempts: number) {
+  const now = Date.now()
+  failingSince ??= now
+  const online = typeof navigator === 'undefined' || navigator.onLine
+  const stuck = attempts >= STUCK_ATTEMPTS || (online && now - failingSince > STUCK_AFTER_MS)
+  setStatus({ lastError: message, stuck })
+  clearStuckTimer()
+  if (!stuck) {
+    stuckTimer = setTimeout(
+      () => {
+        stuckTimer = null
+        if (failingSince !== null && (typeof navigator === 'undefined' || navigator.onLine)) setStatus({ stuck: true })
+      },
+      Math.max(0, STUCK_AFTER_MS - (now - failingSince)) + 1,
+    )
+  }
+}
+
+/** Sending works again (or the failing entry was dropped): forget the failures. */
+function clearFailure() {
+  failingSince = null
+  clearStuckTimer()
+  setStatus({ lastError: null, stuck: false, waitingForSignIn: false })
 }
 
 async function refreshPending() {
@@ -186,6 +246,53 @@ export function enqueue(input: EnqueueInput): Promise<void> {
   })
   enqueueChain = run.catch(() => undefined)
   return run
+}
+
+/** Runs a change to the queued entries after the writes already being added, so the two never interleave. */
+function changeQueue(uid: string, plan: (entries: OutboxEntry[], now: number) => OutboxPlan): Promise<void> {
+  const run = enqueueChain.then(async () => {
+    // A database failure leaves the queue as it was: nothing to undo, and callers have nothing to handle.
+    await localDb.outboxApply(uid, entries => plan(entries, Date.now()))
+    void refreshPending()
+  })
+  enqueueChain = run.catch(() => undefined)
+  return run
+}
+
+/** Drops the queued inserts, upserts and updates for rows that were removed locally, so they are
+ *  never sent: the rows with these ids, and any write whose payload has `reference.column` set to
+ *  `reference.value` (a row this device never stored, pointing at a parent that is gone).
+ *  Entries being sent stay: they are already on their way, and the removal that follows
+ *  them in the queue deals with the row on the server. */
+export function cancelQueued(
+  uid: string,
+  table: string,
+  rowIds: Iterable<string>,
+  reference?: { column: string; value: string },
+): Promise<void> {
+  const ids = new Set(rowIds)
+  return changeQueue(uid, (entries, now) => ({
+    remove: entries
+      .filter(
+        e =>
+          e.table === table &&
+          (e.op === 'insert' || e.op === 'upsert' || e.op === 'update') &&
+          (ids.has(e.row_id) || (reference !== undefined && e.payload[reference.column] === reference.value)) &&
+          !isSending(e, now),
+      )
+      .map(e => e.seq),
+  }))
+}
+
+/** Sets `column` to null in the queued writes of `table` that point at `value`. Used when the
+ *  referenced row is deleted locally and the server would null the reference too (on delete set null),
+ *  so a queued write does not fail on a missing row. Entries being sent stay as they are. */
+export function nullQueuedReference(uid: string, table: string, column: string, value: string): Promise<void> {
+  return changeQueue(uid, (entries, now) => ({
+    replace: entries
+      .filter(e => e.table === table && e.payload[column] === value && !isSending(e, now))
+      .map(e => ({ ...e, payload: { ...e.payload, [column]: null } })),
+  }))
 }
 
 function clearRetryTimer() {
@@ -248,10 +355,12 @@ async function attempt(entry: OutboxEntry): Promise<Outcome> {
     queryCache.deleteByPrefix(`${entry.table}:`)
     console.error(`Dropped a ${entry.op} on ${entry.table}:`, message)
     emit(failedListeners, { table: entry.table, rowId: entry.row_id, message })
+    // The write was undone and the user told: that is not a stuck queue.
+    clearFailure()
     return 'permanent'
   }
   await localDb.outboxSettle(entry.seq, entry.claim!, { attempts, last_error: message })
-  setStatus({ lastError: message })
+  noteFailure(message, attempts)
   return outcome
 }
 
@@ -265,21 +374,22 @@ async function runPass(uid: string): Promise<void> {
       notifyDrained(uid, new Set(entries.map(e => e.table)))
       if (entries.length === 0) {
         backoffMs = BACKOFF_START_MS
-        setStatus({ lastError: null })
+        clearFailure()
         return
       }
       // Never send without a session for this user: it would go out as anon.
       // Checked before claiming, so a claimed entry is sent right away.
       if (!(await isSignedInAs(uid))) {
-        setStatus({ lastError: 'Waiting for sign-in' })
+        setStatus({ lastError: 'Waiting for sign-in', waitingForSignIn: true })
         scheduleRetry()
         return
       }
+      if (status.waitingForSignIn) setStatus({ lastError: null, waitingForSignIn: false })
       // Claim the oldest entry and read it in one transaction: what is sent is exactly
       // what was claimed, and from now on compaction leaves the entry alone.
       const next = await localDb.outboxClaimHead(uid)
       if (next === undefined) {
-        setStatus({ lastError: "Couldn't read the local outbox" })
+        noteFailure("Couldn't read the local outbox", 0)
         scheduleRetry()
         return
       }
@@ -294,7 +404,7 @@ async function runPass(uid: string): Promise<void> {
         await localDb.outboxSettle(next.seq, next.claim!)
         touchedTables.add(next.table)
         backoffMs = BACKOFF_START_MS
-        setStatus({ lastError: null })
+        clearFailure()
       } else if (outcome !== 'permanent') {
         // Network or auth trouble: keep the entry, stop, and try again later.
         scheduleRetry()
@@ -342,6 +452,10 @@ export function flushNow(): Promise<void> {
 
 const onOnline = () => {
   backoffMs = BACKOFF_START_MS
+  // A new connection starts a new count: earlier failures may have been the outage itself.
+  failingSince = null
+  clearStuckTimer()
+  setStatus({ stuck: false })
   void flushNow()
 }
 const onVisible = () => {
@@ -373,5 +487,7 @@ export function stopSync() {
   clearRetryTimer()
   backoffMs = BACKOFF_START_MS
   touchedTables.clear()
-  setStatus({ pending: 0, syncing: false, lastError: null })
+  failingSince = null
+  clearStuckTimer()
+  setStatus({ pending: 0, syncing: false, lastError: null, stuck: false, waitingForSignIn: false })
 }

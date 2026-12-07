@@ -31,7 +31,8 @@ export interface OutboxEntry {
   seq: number
   user_id: string
   table: string
-  op: 'insert' | 'update' | 'delete' | 'upsert'
+  /** 'delete_where' deletes every row matching {parent_type, parent_id} in the payload; its row_id is only a label. */
+  op: 'insert' | 'update' | 'delete' | 'upsert' | 'delete_where'
   row_id: string
   payload: Record<string, unknown>
   on_conflict?: string
@@ -367,6 +368,17 @@ export async function clearOutbox(userId?: string): Promise<void> {
     const keys = store.index('user_id').getAllKeys(userId)
     keys.onsuccess = () => {
       for (const key of keys.result) store.delete(key)
+    }
+  })
+}
+
+/** Drops the unsent edits of every user except this one (another user signed in on this device). */
+export async function clearOutboxExcept(userId: string): Promise<void> {
+  await transact<void>([OUTBOX_STORE], 'readwrite', undefined, tx => {
+    const store = tx.objectStore(OUTBOX_STORE)
+    const all = store.getAll()
+    all.onsuccess = () => {
+      for (const entry of all.result as OutboxEntry[]) if (entry.user_id !== userId) store.delete(entry.seq)
     }
   })
 }

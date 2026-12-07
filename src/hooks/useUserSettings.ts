@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { supabase } from '../lib/supabase'
 import * as localDb from '../lib/localDb'
 import { isSignedInAs } from '../lib/session'
+import * as syncEngine from '../lib/syncEngine'
 import { useAuth } from './useAuth'
 import { useToast } from './useToast'
 import type { UserSettings } from '../types/database'
@@ -54,6 +55,50 @@ type SettingsPartial = Partial<{
   gym_routine: string[]
 }>
 
+// Many components mount this hook (timer, Health, Budget, Gym). They share one failure
+// subscription, one toast and one server read, instead of repeating each per instance.
+interface FailureListener {
+  reload: () => void
+  pushToast: (message: string) => void
+}
+const failureListeners = new Set<FailureListener>()
+let stopFailureWatch: (() => void) | null = null
+
+/** Calls `reload` on every mounted instance when the server refuses a settings write, and toasts once. */
+function watchSettingsFailures(listener: FailureListener): () => void {
+  failureListeners.add(listener)
+  stopFailureWatch ??= syncEngine.onFailed(failure => {
+    if (failure.table !== 'user_settings') return
+    const all = Array.from(failureListeners)
+    all[0]?.pushToast(MSG_SETTINGS)
+    for (const each of all) each.reload()
+  })
+  return () => {
+    failureListeners.delete(listener)
+    if (failureListeners.size === 0) {
+      stopFailureWatch?.()
+      stopFailureWatch = null
+    }
+  }
+}
+
+let settingsFetch: { userId: string; promise: Promise<{ data: UserSettings | null; error: unknown }> } | null = null
+
+/** The user's settings row from the server. Instances that load together share one request. */
+function fetchSettingsRow(userId: string) {
+  if (settingsFetch?.userId === userId) return settingsFetch.promise
+  const promise = Promise.resolve(
+    supabase.from('user_settings').select().eq('user_id', userId).maybeSingle(),
+  ) as Promise<{ data: UserSettings | null; error: unknown }>
+  const entry = { userId, promise }
+  settingsFetch = entry
+  const clear = () => {
+    if (settingsFetch === entry) settingsFetch = null
+  }
+  promise.then(clear, clear)
+  return promise
+}
+
 export function useUserSettings() {
   const { user } = useAuth()
   const userId = user?.id
@@ -63,6 +108,8 @@ export function useUserSettings() {
   // Queue changes made before the DB row is known so they can be persisted
   const pendingChanges = useRef<SettingsPartial>({})
   const settingsRef = useRef(settings)
+  // Counts local edits, so a server answer that predates one is not applied over it.
+  const editsRef = useRef(0)
   useEffect(() => {
     settingsRef.current = settings
   })
@@ -105,7 +152,8 @@ export function useUserSettings() {
         return
       }
 
-      const { data, error } = await supabase.from('user_settings').select().eq('user_id', userId).maybeSingle()
+      const editsAtStart = editsRef.current
+      const { data, error } = await fetchSettingsRow(userId)
       if (error) {
         // Keep the cached row (or defaults) instead of trying to insert a new one.
         if (!cancelled) setLoading(false)
@@ -129,25 +177,50 @@ export function useUserSettings() {
         if (!cancelled && inserted) setSettings(inserted)
         pendingChanges.current = {}
       } else if (!cancelled) {
+        // No row on screen yet (the local copy was wiped, e.g. by a session that was revoked):
+        // the queued edits are the user's newest values and go on top of the server row.
+        const noRowShown = !local && !settingsRef.current.id
+        const queued = noRowShown
+          ? (await localDb.outboxList(userId)).filter(
+              e => e.table === 'user_settings' && e.op === 'update' && e.row_id === data.id,
+            )
+          : []
+        if (cancelled) return
         const pending = pendingChanges.current
         const hasPending = Object.keys(pending).length > 0
         pendingChanges.current = {}
+        // Local edits are newer than this answer: keep them, the outbox sends them.
+        if (
+          !hasPending &&
+          !noRowShown &&
+          (editsRef.current !== editsAtStart || (await syncEngine.hasPending(userId, 'user_settings')))
+        ) {
+          if (!cancelled) setLoading(false)
+          return
+        }
         // Merge any changes the user made while the DB was loading
-        const merged = hasPending ? { ...data, ...pending } : data
+        const merged = Object.assign({}, data, ...queued.map(e => e.payload), hasPending ? pending : {}) as UserSettings
         setSettings(merged)
+        void localDb.put('user_settings', merged, gen)
         if (hasPending) {
-          // Must be awaited: postgrest builders only send the request when awaited.
-          const { error: flushError } = await supabase.from('user_settings').update(pending).eq('id', data.id)
-          if (flushError) pushToast(MSG_SETTINGS)
-          if (!flushError) void localDb.put('user_settings', merged, gen)
-          else void localDb.put('user_settings', data, gen)
-        } else {
-          void localDb.put('user_settings', merged, gen)
+          try {
+            await syncEngine.enqueue({
+              table: 'user_settings',
+              user_id: userId,
+              op: 'update',
+              row_id: data.id,
+              payload: pending,
+            })
+          } catch {
+            pushToast(MSG_SETTINGS)
+          }
         }
       }
       if (!cancelled) setLoading(false)
     }
     load()
+    // The server refused a settings write: it was dropped, so show what the server has.
+    const offFailed = watchSettingsFailures({ reload: () => void load(), pushToast })
     // Offline with no stored row, changes are queued in pendingChanges. When the
     // connection returns, load again so the row is found or created and they are flushed.
     const handleOnline = () => {
@@ -156,6 +229,7 @@ export function useUserSettings() {
     window.addEventListener('online', handleOnline)
     return () => {
       cancelled = true
+      offFailed()
       window.removeEventListener('online', handleOnline)
     }
   }, [userId, pushToast])
@@ -165,19 +239,30 @@ export function useUserSettings() {
   const updateSettings = useCallback(
     async (partial: SettingsPartial) => {
       // Optimistic update — always works since settings is never null
+      editsRef.current += 1
+      settingsRef.current = { ...settingsRef.current, ...partial }
       setSettings(prev => ({ ...prev, ...partial }))
 
-      if (settingsId) {
-        const gen = localDb.getGeneration()
-        const { error } = await supabase.from('user_settings').update(partial).eq('id', settingsId)
-        if (error) pushToast(MSG_SETTINGS)
-        else void localDb.put('user_settings', { ...settingsRef.current, ...partial }, gen)
+      if (settingsId && userId) {
+        // Local-first: save the row on this device now, the outbox sends it when it can.
+        void localDb.put('user_settings', settingsRef.current, localDb.getGeneration())
+        try {
+          await syncEngine.enqueue({
+            table: 'user_settings',
+            user_id: userId,
+            op: 'update',
+            row_id: settingsId,
+            payload: partial,
+          })
+        } catch {
+          pushToast(MSG_SETTINGS)
+        }
       } else {
         // DB row not loaded yet — queue for persistence
         Object.assign(pendingChanges.current, partial)
       }
     },
-    [settingsId, pushToast],
+    [settingsId, userId, pushToast],
   )
 
   const timerMode: TimerMode = (settings.timer_mode as TimerMode) || DEFAULTS.timerMode

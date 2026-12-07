@@ -1,8 +1,9 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { isAuthError, isAuthRetryableFetchError, type User, type Session } from '@supabase/supabase-js'
 import { supabase, AUTH_STORAGE_KEY } from '../lib/supabase'
 import { clearTableCache } from '../lib/tableCache'
-import { clearAll as clearLocalDb } from '../lib/localDb'
+import { clearAll as clearLocalDb, clearOutbox, clearOutboxExcept, outboxCount } from '../lib/localDb'
+import { flushNow } from '../lib/syncEngine'
 
 interface AuthContextType {
   user: User | null
@@ -37,6 +38,11 @@ function writeCachedUser(user: User | null) {
   }
 }
 
+// How long sign-out waits for unsent writes to go out before asking the user.
+const SIGN_OUT_FLUSH_MS = 5000
+
+const changes = (n: number) => `${n} change${n === 1 ? '' : 's'}`
+
 // If getSession is still pending after this long (supabase-js retries a token
 // refresh for ~30s when the network is dead), open with the cached user meanwhile.
 const SLOW_SESSION_MS = 3000
@@ -68,7 +74,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
+    // Unsent writes of another user must never be sent as (or shown to) this one.
+    let appliedUserId: string | null = null
     const applySession = (session: Session) => {
+      if (appliedUserId !== session.user.id) {
+        appliedUserId = session.user.id
+        void clearOutboxExcept(session.user.id)
+      }
       setSession(session)
       setUser(session.user)
       writeCachedUser(session.user)
@@ -134,11 +146,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return { error: error as Error | null }
   }, [])
 
-  const signOut = useCallback(async () => {
+  const userId = user?.id
+  const runSignOut = useCallback(async () => {
     if (isGuest) {
       void clearLocalState()
       setIsGuest(false)
       return
+    }
+    // Signing out drops writes that were never sent. Try to send them first, then ask.
+    if (userId) {
+      let pending = await outboxCount(userId)
+      if (pending > 0 && navigator.onLine) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        await Promise.race([flushNow(), new Promise<void>(resolve => (timer = setTimeout(resolve, SIGN_OUT_FLUSH_MS)))])
+        clearTimeout(timer)
+        pending = await outboxCount(userId)
+      }
+      if (
+        pending > 0 &&
+        !window.confirm(
+          `You have ${changes(pending)} that ${pending === 1 ? "hasn't" : "haven't"} synced and will be lost if you sign out. Sign out anyway?`,
+        )
+      ) {
+        return
+      }
     }
     // scope 'local' keeps other devices signed in, but supabase-js still calls the
     // server first. Offline that fails and the session stays in storage, so remove it
@@ -152,7 +183,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     }
     await clearLocalState()
-  }, [isGuest, clearLocalState])
+    if (userId) await clearOutbox(userId)
+  }, [isGuest, userId, clearLocalState])
+
+  // A second click while the first sign-out waits (up to 5s of syncing, then a confirm) is ignored.
+  const signingOut = useRef(false)
+  const signOut = useCallback(async () => {
+    if (signingOut.current) return
+    signingOut.current = true
+    try {
+      await runSignOut()
+    } finally {
+      signingOut.current = false
+    }
+  }, [runSignOut])
 
   const continueAsGuest = useCallback(() => {
     clearTableCache()
