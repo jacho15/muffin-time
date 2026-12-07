@@ -28,6 +28,9 @@ class LRUCache<V> {
   delete(key: string) {
     this.map.delete(key)
   }
+  deleteByPrefix(prefix: string) {
+    for (const key of Array.from(this.map.keys())) if (key.startsWith(prefix)) this.map.delete(key)
+  }
   has(key: string) {
     return this.map.has(key)
   }

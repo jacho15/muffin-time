@@ -205,3 +205,169 @@ test('data screens render from the local copy with no network', async ({ page, c
   await expect(page).toHaveURL(/\/tasks$/)
   await expect(page.getByText(/couldn't load your latest data/i)).toHaveCount(0)
 })
+
+/** Rows of one store of the app's local IndexedDB (the data stores and the outbox). */
+function localRows<T = Record<string, unknown>>(page: Page, store: string) {
+  return page.evaluate(
+    store =>
+      new Promise<unknown[]>(resolve => {
+        const open = indexedDB.open('muffin-time')
+        open.onerror = () => resolve([])
+        open.onsuccess = () => {
+          const db = open.result
+          if (!db.objectStoreNames.contains(store)) return resolve([])
+          const all = db.transaction(store).objectStore(store).getAll()
+          all.onsuccess = () => resolve(all.result)
+          all.onerror = () => resolve([])
+        }
+      }),
+    store,
+  ) as Promise<T[]>
+}
+
+type OutboxRow = { op: string; table: string; row_id: string; payload: Record<string, unknown> }
+type SentWrite = { method: string; pathname: string; search: string; body: Record<string, unknown> | null }
+
+test('writes made offline show at once, survive a reload and reach Supabase when the network returns', async ({
+  page,
+  context,
+}) => {
+  const data = fixtures()
+  const base = { user_id: USER_ID, created_at: '2026-01-01T00:00:00Z' }
+  const today = new Date().toISOString().slice(0, 10)
+  data.todos.push({
+    ...base,
+    id: 'todo-2',
+    title: 'Delete me offline',
+    description: null,
+    due_date: today,
+    completed: false,
+    type: null,
+    status: null,
+    course: null,
+    recurrence: null,
+    recurrence_until: null,
+    position: 1,
+  })
+  let blocked = false
+  const sent: SentWrite[] = []
+
+  // A tiny fake PostgREST: reads return `data`, and writes change it, so a refetch shows what was sent.
+  await context.route(`${SUPABASE_URL}/**`, route => {
+    const request = route.request()
+    const cors = {
+      'access-control-allow-origin': '*',
+      'access-control-allow-headers': request.headers()['access-control-request-headers'] ?? '*',
+      'access-control-allow-methods': '*',
+    }
+    if (blocked) return route.abort('internetdisconnected')
+    const method = request.method()
+    if (method === 'OPTIONS') return route.fulfill({ status: 204, headers: cors })
+    const { pathname, searchParams, search } = new URL(request.url())
+    const table = pathname.match(/^\/rest\/v1\/(\w+)$/)?.[1]
+    if (table && method === 'GET') return route.fulfill({ json: data[table] ?? [], headers: cors })
+    if (table) {
+      const body = request.postDataJSON() as Record<string, unknown> | null
+      sent.push({ method, pathname, search, body })
+      const rows = (data[table] ??= []) as Record<string, unknown>[]
+      const id = searchParams.get('id')?.replace(/^eq\./, '')
+      if (method === 'POST' && body) {
+        for (const row of [body].flat() as Record<string, unknown>[]) {
+          const existing = rows.find(r => r.id === row.id)
+          if (existing) Object.assign(existing, row)
+          else rows.push({ ...base, ...row })
+        }
+      } else if (method === 'PATCH' && body) {
+        Object.assign(rows.find(r => r.id === id) ?? {}, body)
+      } else if (method === 'DELETE') {
+        data[table] = rows.filter(r => r.id !== id)
+      }
+      return route.fulfill({ status: method === 'POST' ? 201 : 204, headers: cors })
+    }
+    if (pathname === '/auth/v1/user') return route.fulfill({ json: USER, headers: cors })
+    return route.fulfill({ json: {}, headers: cors })
+  })
+
+  await context.addInitScript(
+    ([key, value]) => {
+      if (!sessionStorage.getItem('e2e-seeded')) {
+        localStorage.setItem(key, value)
+        sessionStorage.setItem('e2e-seeded', '1')
+      }
+    },
+    [AUTH_STORAGE_KEY, JSON.stringify(fakeSession(Math.floor(Date.now() / 1000) + 3600))],
+  )
+
+  // Online first: load the tasks screen so the local copy and the service worker are ready.
+  await page.goto('/tasks')
+  await expect(page.getByText('Buy lab notebook').first()).toBeVisible()
+  await expect(page.getByText('Delete me offline').first()).toBeVisible()
+  await page.evaluate(() => navigator.serviceWorker.ready)
+  await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true)
+  await expect.poll(() => localRowCount(page, 'todos')).toBe(2)
+
+  blocked = true
+  await context.setOffline(true)
+
+  // Create, edit and delete through the real UI. Each must show at once, with no network.
+  await page.getByRole('button', { name: 'Add Todo' }).click()
+  await page.getByPlaceholder('Untitled todo').fill('Created offline')
+  await page.getByRole('button', { name: 'Create', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByText('Created offline').first()).toBeVisible()
+
+  await page.getByText('Buy lab notebook').first().dblclick()
+  await page.getByPlaceholder('Untitled todo').fill('Renamed offline')
+  await page.getByRole('button', { name: 'Update', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByText('Renamed offline').first()).toBeVisible()
+  await expect(page.getByText('Buy lab notebook')).toHaveCount(0)
+
+  await page.getByText('Delete me offline').first().dblclick()
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByText('Delete me offline')).toHaveCount(0)
+
+  // The three writes wait in the outbox, in order. The new row has a client-made id.
+  await expect
+    .poll(() => localRows<OutboxRow>(page, 'outbox').then(rows => rows.map(r => r.op)))
+    .toEqual(['insert', 'update', 'delete'])
+  const [insertEntry, updateEntry, deleteEntry] = await localRows<OutboxRow>(page, 'outbox')
+  const newId = insertEntry.row_id
+  expect(newId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+  expect(insertEntry.payload).toMatchObject({ id: newId, user_id: USER_ID, title: 'Created offline' })
+  expect(updateEntry).toMatchObject({ row_id: 'todo-1', payload: { title: 'Renamed offline' } })
+  expect(deleteEntry).toMatchObject({ row_id: 'todo-2' })
+
+  // Reload while still offline: everything persists, nothing is sent, no error toast.
+  await page.reload()
+  await expect(page.getByText('Created offline').first()).toBeVisible()
+  await expect(page.getByText('Renamed offline').first()).toBeVisible()
+  await expect(page.getByText('Delete me offline')).toHaveCount(0)
+  await expect(page.getByText(/was undone|couldn't save/i)).toHaveCount(0)
+  expect(await localRows(page, 'outbox')).toHaveLength(3)
+  expect(sent).toEqual([])
+
+  // Back online: the engine sends the three writes in order, then the screen refetches.
+  blocked = false
+  await context.setOffline(false)
+  await expect.poll(() => sent.length).toBe(3)
+  await expect.poll(() => localRows(page, 'outbox')).toHaveLength(0)
+
+  const [post, patch, remove] = sent
+  expect(post).toMatchObject({ method: 'POST', pathname: '/rest/v1/todos' })
+  expect(post.search).toContain('on_conflict=id')
+  expect(post.body).toMatchObject({ id: newId, user_id: USER_ID, title: 'Created offline' })
+  expect(patch).toMatchObject({ method: 'PATCH', search: '?id=eq.todo-1', body: { title: 'Renamed offline' } })
+  expect(remove).toMatchObject({ method: 'DELETE', search: '?id=eq.todo-2' })
+
+  // The server state now matches the screen, and a fresh load shows the same data.
+  expect((data.todos as { title: string }[]).map(t => t.title).sort()).toEqual(['Created offline', 'Renamed offline'])
+  await expect(page.getByText('Created offline').first()).toBeVisible()
+  await expect(page.getByText('Renamed offline').first()).toBeVisible()
+  await expect(page.getByText('Delete me offline')).toHaveCount(0)
+  await page.reload()
+  await expect(page.getByText('Created offline').first()).toBeVisible()
+  await expect(page.getByText('Renamed offline').first()).toBeVisible()
+  await expect(page.getByText('Delete me offline')).toHaveCount(0)
+})

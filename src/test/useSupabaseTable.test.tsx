@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import * as localDb from '../lib/localDb'
+import * as syncEngine from '../lib/syncEngine'
 import { clearTableCache } from '../lib/tableCache'
 
 type Todo = { id: string; user_id: string; title: string; position: number | null }
@@ -11,21 +12,40 @@ const mocks = vi.hoisted(() => ({
   pushToast: vi.fn(),
   // What the next select().eq().order().limit() resolves with.
   selectResult: () => Promise.resolve({ data: [] as unknown[], error: null as unknown }),
-  insertResult: () => Promise.resolve({ data: null as unknown, error: null as unknown }),
-  updateResult: () => Promise.resolve({ data: null as unknown, error: null as unknown }),
-  deleteResult: () => Promise.resolve({ error: null as unknown }),
+  // The sync engine's writes: every call is recorded here and answered with `writeResult`.
+  writes: [] as unknown[],
+  writeResult: () => Promise.resolve({ error: null as unknown, status: 200 }),
   // What supabase.auth.getSession() resolves with; the default is a valid session for u1.
   getSession: () => Promise.resolve({ data: { session: { user: { id: 'u1' } } as unknown } }),
 }))
 
+// Writes resolve like a supabase-js builder: awaitable, with a no-op abortSignal().
+const answerWrite = () => {
+  const answer = mocks.writeResult()
+  return Object.assign(answer, { abortSignal: () => answer })
+}
+
 vi.mock('../lib/supabase', () => ({
   supabase: {
     auth: { getSession: () => mocks.getSession() },
-    from: () => ({
+    from: (table: string) => ({
       select: () => ({ eq: () => ({ order: () => ({ limit: () => mocks.selectResult() }) }) }),
-      insert: () => ({ select: () => ({ single: () => mocks.insertResult() }) }),
-      update: () => ({ eq: () => ({ select: () => ({ single: () => mocks.updateResult() }) }) }),
-      delete: () => ({ eq: () => mocks.deleteResult() }),
+      upsert: (payload: unknown) => {
+        mocks.writes.push({ table, op: 'upsert', payload })
+        return answerWrite()
+      },
+      update: (payload: unknown) => ({
+        eq: (_col: string, id: string) => {
+          mocks.writes.push({ table, op: 'update', id, payload })
+          return answerWrite()
+        },
+      }),
+      delete: () => ({
+        eq: (_col: string, id: string) => {
+          mocks.writes.push({ table, op: 'delete', id })
+          return answerWrite()
+        },
+      }),
     }),
   },
 }))
@@ -63,12 +83,17 @@ describe('useSupabaseTable with a local database', () => {
     mocks.pushToast.mockReset()
     mocks.selectResult = () => Promise.resolve({ data: [], error: null })
     mocks.getSession = () => Promise.resolve({ data: { session: { user: { id: 'u1' } } } })
+    mocks.writes = []
+    mocks.writeResult = () => Promise.resolve({ error: null, status: 200 })
+    syncEngine.stopSync()
     clearTableCache()
+    await localDb.clearOutbox()
     await localDb.clearAll()
     setOnline(true)
   })
 
   afterEach(() => {
+    syncEngine.stopSync()
     vi.restoreAllMocks()
   })
 
@@ -159,20 +184,6 @@ describe('useSupabaseTable with a local database', () => {
     expect(await localDb.getAll('todos', 'u1')).toEqual([])
   })
 
-  it('does not mirror a create that resolves after clearAll', async () => {
-    const { result } = renderTable()
-    await waitFor(() => expect(result.current.loading).toBe(false))
-    let release!: (value: { data: Todo; error: null }) => void
-    mocks.insertResult = () => new Promise(resolve => (release = resolve)) as never
-    await act(async () => {
-      const pending = result.current.create({ title: 'n' })
-      await localDb.clearAll()
-      release({ data: todo('n', 1), error: null })
-      await pending
-    })
-    expect(await localDb.getAll('todos', 'u1')).toEqual([])
-  })
-
   it('keeps local rows and toasts when the fetch fails while online', async () => {
     await localDb.put('todos', todo('a', 1))
     mocks.selectResult = () => Promise.resolve({ data: [], error: { message: 'boom' } })
@@ -237,38 +248,190 @@ describe('useSupabaseTable with a local database', () => {
     await waitFor(() => expect(result.current.rows.map(r => r.id)).toEqual(['a', 'b']))
   })
 
-  it('mirrors successful create, update and remove into the local database', async () => {
-    const { result } = renderTable()
-    await waitFor(() => expect(result.current.loading).toBe(false))
-    const ids = async () => (await localDb.getAll<Todo>('todos', 'u1')).map(r => `${r.id}:${r.title}`).sort()
+  describe('local-first writes', () => {
+    const outbox = async () =>
+      (await localDb.outboxList('u1')).map(e => ({ op: e.op, id: e.row_id, payload: e.payload }))
+    const stored = async () => (await localDb.getAll<Todo>('todos', 'u1')).map(r => `${r.id}:${r.title}`).sort()
 
-    mocks.insertResult = () => Promise.resolve({ data: todo('n', 1), error: null })
-    await act(async () => {
-      await result.current.create({ title: 'n' })
-    })
-    await waitFor(async () => expect(await ids()).toEqual(['n:n']))
+    it('create shows the row at once, stores it locally and queues an insert, without any network call', async () => {
+      const { result } = renderTable()
+      await waitFor(() => expect(result.current.loading).toBe(false))
+      let created!: Todo & { created_at: string; description: null; completed: boolean }
+      await act(async () => {
+        created = (await result.current.create({ id: 'fixed', title: 'n' })) as typeof created
+      })
 
-    mocks.updateResult = () => Promise.resolve({ data: { ...todo('n', 1), title: 'renamed' }, error: null })
-    await act(async () => {
-      await result.current.update('n', { title: 'renamed' })
+      expect(created).toMatchObject({ id: 'fixed', user_id: 'u1', title: 'n', description: null, completed: false })
+      expect(created.created_at).toEqual(expect.any(String))
+      expect(result.current.rows.map(r => r.id)).toEqual(['fixed'])
+      expect(await stored()).toEqual(['fixed:n'])
+      // Only what the caller gave, plus id, user and creation time: no made-up defaults.
+      expect(await outbox()).toEqual([
+        {
+          op: 'insert',
+          id: 'fixed',
+          payload: { id: 'fixed', user_id: 'u1', title: 'n', created_at: created.created_at },
+        },
+      ])
+      expect(mocks.writes).toEqual([])
     })
-    await waitFor(async () => expect(await ids()).toEqual(['n:renamed']))
 
-    mocks.deleteResult = () => Promise.resolve({ error: null })
-    await act(async () => {
-      await result.current.remove('n')
+    it('create makes an id when none is given', async () => {
+      const { result } = renderTable()
+      await waitFor(() => expect(result.current.loading).toBe(false))
+      await act(async () => {
+        const row = await result.current.create({ title: 'n', position: undefined } as never)
+        expect(row.id).toMatch(/^[0-9a-f-]{36}$/)
+      })
+      expect((await outbox())[0].payload).not.toHaveProperty('position')
     })
-    await waitFor(async () => expect(await ids()).toEqual([]))
+
+    it('update merges into the local row and queues only the changed fields', async () => {
+      await localDb.put('todos', todo('a', 1))
+      mocks.selectResult = () => Promise.resolve({ data: [todo('a', 1)], error: null })
+      const { result } = renderTable()
+      await waitFor(() => expect(result.current.rows.map(r => r.id)).toEqual(['a']))
+      await act(async () => {
+        const updated = await result.current.update('a', { title: 'renamed' })
+        expect(updated).toEqual({ ...todo('a', 1), title: 'renamed' })
+      })
+      expect(result.current.rows[0].title).toBe('renamed')
+      expect(await stored()).toEqual(['a:renamed'])
+      expect(await outbox()).toEqual([{ op: 'update', id: 'a', payload: { title: 'renamed' } }])
+    })
+
+    it('update of an unknown row throws and toasts unless silent', async () => {
+      const { result } = renderTable()
+      await waitFor(() => expect(result.current.loading).toBe(false))
+      await act(async () => {
+        await expect(result.current.update('nope', { title: 'x' })).rejects.toThrow()
+        await expect(result.current.update('nope', { title: 'x' }, { silent: true })).rejects.toThrow()
+      })
+      expect(mocks.pushToast).toHaveBeenCalledTimes(1)
+      expect(await outbox()).toEqual([])
+    })
+
+    it('remove drops the row locally and queues a delete; deleting a never-sent row queues nothing', async () => {
+      await localDb.put('todos', todo('a', 1))
+      mocks.selectResult = () => Promise.resolve({ data: [todo('a', 1)], error: null })
+      const { result } = renderTable()
+      await waitFor(() => expect(result.current.rows.map(r => r.id)).toEqual(['a']))
+      await act(async () => {
+        await result.current.remove('a')
+        await result.current.create({ id: 'b', title: 'b' })
+        await result.current.remove('b')
+      })
+      expect(result.current.rows).toEqual([])
+      expect(await stored()).toEqual([])
+      expect(await outbox()).toEqual([{ op: 'delete', id: 'a', payload: {} }])
+    })
+
+    it('undoes the local change and toasts when the change cannot be queued', async () => {
+      const { result } = renderTable()
+      await waitFor(() => expect(result.current.loading).toBe(false))
+      vi.spyOn(syncEngine, 'enqueue').mockRejectedValue(new Error('no storage'))
+      await act(async () => {
+        await expect(result.current.create({ title: 'x' })).rejects.toThrow('no storage')
+      })
+      expect(result.current.rows).toEqual([])
+      expect(mocks.pushToast).toHaveBeenCalledTimes(1)
+    })
+
+    it('sends the queued writes later, with the client ids, and refetches once they are drained', async () => {
+      const { result } = renderTable()
+      await waitFor(() => expect(result.current.loading).toBe(false))
+      syncEngine.startSync('u1')
+      mocks.selectResult = () => Promise.resolve({ data: [{ ...todo('fixed', 1), title: 'from server' }], error: null })
+
+      await act(async () => {
+        await result.current.create({ id: 'fixed', title: 'n' })
+      })
+
+      await waitFor(() => expect(result.current.rows.map(r => r.title)).toEqual(['from server']))
+      expect(mocks.writes).toEqual([expect.objectContaining({ table: 'todos', op: 'upsert' })])
+      expect(await localDb.outboxCount('u1')).toBe(0)
+      expect(await stored()).toEqual(['fixed:from server'])
+    })
+
+    it('toasts once and refetches when the server refuses a queued write for good', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      const { result } = renderTable()
+      await waitFor(() => expect(result.current.loading).toBe(false))
+      const select = vi.fn(() => Promise.resolve({ data: [], error: null }))
+      mocks.selectResult = select
+      mocks.writeResult = () => Promise.resolve({ error: { message: 'rls', code: '42501' }, status: 403 })
+      syncEngine.startSync('u1')
+
+      await act(async () => {
+        await result.current.create({ id: 'fixed', title: 'n' })
+      })
+
+      await waitFor(() => expect(result.current.rows).toEqual([]))
+      expect(select).toHaveBeenCalled()
+      expect(mocks.pushToast).toHaveBeenCalledTimes(1)
+      expect(mocks.pushToast).toHaveBeenCalledWith("Couldn't save a change to your task, so it was undone.")
+      expect(await stored()).toEqual([])
+    })
   })
 
-  it('does not mirror a failed write', async () => {
-    const { result } = renderTable()
-    await waitFor(() => expect(result.current.loading).toBe(false))
-    mocks.insertResult = () => Promise.resolve({ data: null, error: { message: 'no' } })
-    await act(async () => {
-      await expect(result.current.create({ title: 'x' })).rejects.toBeTruthy()
+  describe('network answers versus local edits', () => {
+    it('discards a fetch that was in flight while a local change was made', async () => {
+      await localDb.put('todos', todo('a', 1))
+      let release!: (value: { data: Todo[]; error: null }) => void
+      const select = vi.fn(() => new Promise<{ data: Todo[]; error: null }>(resolve => (release = resolve)))
+      mocks.selectResult = select as never
+      const { result } = renderTable()
+      await waitFor(() => expect(release).toBeDefined())
+
+      await act(async () => {
+        await result.current.update('a', { title: 'edited' })
+      })
+      // The answer was computed before the edit, so it still has the old title.
+      await act(async () => release({ data: [todo('a', 1)], error: null }))
+
+      await waitFor(() => expect(result.current.loading).toBe(false))
+      expect(result.current.rows.map(r => r.title)).toEqual(['edited'])
+      expect((await localDb.getAll<Todo>('todos', 'u1')).map(r => r.title)).toEqual(['edited'])
     })
-    expect(await localDb.getAll('todos', 'u1')).toEqual([])
+
+    it('does not fetch or replace local rows while the outbox holds writes for the table', async () => {
+      await localDb.put('todos', todo('a', 1))
+      await syncEngine.enqueue({
+        user_id: 'u1',
+        table: 'todos',
+        op: 'update',
+        row_id: 'a',
+        payload: { title: 'edited offline' },
+      })
+      await localDb.put('todos', { ...todo('a', 1), title: 'edited offline' } as Todo)
+      const select = vi.fn(() => Promise.resolve({ data: [], error: null }))
+      mocks.selectResult = select
+
+      const { result } = renderTable()
+      await waitFor(() => expect(result.current.loading).toBe(false))
+      await act(async () => {
+        window.dispatchEvent(new Event('online'))
+      })
+
+      expect(select).not.toHaveBeenCalled()
+      expect(result.current.rows.map(r => r.title)).toEqual(['edited offline'])
+      expect((await localDb.getAll<Todo>('todos', 'u1')).map(r => r.title)).toEqual(['edited offline'])
+    })
+
+    it('discards an answer when another tab queued a write for the table during the request', async () => {
+      await localDb.put('todos', todo('a', 1))
+      let release!: (value: { data: Todo[]; error: null }) => void
+      mocks.selectResult = (() => new Promise(resolve => (release = resolve))) as never
+      const { result } = renderTable()
+      await waitFor(() => expect(release).toBeDefined())
+
+      await syncEngine.enqueue({ user_id: 'u1', table: 'todos', op: 'delete', row_id: 'a', payload: {} })
+      await act(async () => release({ data: [], error: null }))
+
+      await waitFor(() => expect(result.current.loading).toBe(false))
+      expect(result.current.rows.map(r => r.id)).toEqual(['a'])
+      expect((await localDb.getAll('todos', 'u1')).length).toBe(1)
+    })
   })
 
   it('never touches the local database in guest mode', async () => {

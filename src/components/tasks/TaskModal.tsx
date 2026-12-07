@@ -523,6 +523,7 @@ export default function TaskModal({
           {initialItem && (
             <button
               onClick={handleDelete}
+              aria-label="Delete"
               className="px-4 py-2 rounded-lg bg-red-500/20 text-red-400 text-sm hover:bg-red-500/30 transition-colors"
             >
               <Trash2 size={16} />

@@ -3,6 +3,7 @@ import { supabase } from '../lib/supabase'
 import { queryCache, inflightQueries } from '../lib/tableCache'
 import * as localDb from '../lib/localDb'
 import { isSignedInAs } from '../lib/session'
+import * as syncEngine from '../lib/syncEngine'
 import { useAuth } from './useAuth'
 import { useToast } from './useToast'
 
@@ -11,8 +12,69 @@ import { useToast } from './useToast'
 export type MutationOpts = { silent?: boolean }
 
 const MSG_SAVE = "Couldn't save your changes. Check your connection and try again."
-const MSG_DELETE = "Couldn't delete that. Check your connection and try again."
+const TABLE_LABELS: Record<string, string> = {
+  calendars: 'calendar',
+  events: 'event',
+  subjects: 'subject',
+  subsections: 'subsection',
+  todos: 'task',
+  assignments: 'assignment',
+  expenses: 'expense',
+  workout_logs: 'workout',
+  period_logs: 'period log',
+}
+const MSG_UNDONE = (table: string) =>
+  `Couldn't save a change to your ${TABLE_LABELS[table] ?? 'data'}, so it was undone.`
 const MSG_LOAD = "Couldn't load your latest data. Check your connection."
+
+/** What a new row looks like locally before the server answers: nullable columns are
+ *  null and the other database defaults are filled in. These are only for the local
+ *  copy; the outbox sends just what the caller gave, and the next fetch replaces the row. */
+export const TABLE_DEFAULTS: Record<string, Record<string, unknown>> = {
+  calendars: { visible: true },
+  events: { description: null, recurrence: null, recurrence_until: null },
+  subjects: { archived: false, position: null },
+  subsections: {},
+  focus_sessions: { subsection_id: null, end_time: null, duration_seconds: null },
+  todos: {
+    description: null,
+    due_date: null,
+    completed: false,
+    type: null,
+    status: null,
+    course: null,
+    recurrence: null,
+    recurrence_until: null,
+    position: null,
+  },
+  assignments: {
+    description: null,
+    course: null,
+    completed: false,
+    type: null,
+    status: null,
+    recurrence: null,
+    recurrence_until: null,
+    position: null,
+  },
+  expenses: { note: null, card: null },
+  workout_logs: { note: null },
+  period_logs: { flow: null, symptoms: null, mood: null, notes: null },
+  recurrence_exceptions: { overrides: null },
+}
+
+// Counts local changes per table (a write, or a reconcile after the server answered).
+// A fetch that started before the count changed is stale and must not overwrite local rows.
+const tableVersions = new Map<string, number>()
+const tableVersion = (table: string) => tableVersions.get(table) ?? 0
+const bumpTableVersion = (table: string) => tableVersions.set(table, tableVersion(table) + 1)
+
+// Several mounted hooks hear about the same failed batch: toast it once.
+const TOAST_WINDOW_MS = 3000
+const lastUndoneToast = new Map<string, number>()
+
+const withoutUndefined = (values: object) =>
+  Object.fromEntries(Object.entries(values).filter(([, value]) => value !== undefined))
 
 /** Orders local rows like the server query (PostgREST): nulls last when ascending,
  *  nulls first when descending, stable for ties. */
@@ -110,13 +172,22 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
 
       // Rows fetched before a sign-out must not reach IndexedDB or the shared cache.
       const gen = localDb.getGeneration()
+      const versionAtStart = tableVersion(table)
       let cacheable = true
+      // The newest local rows: the shared cache is written synchronously by every local change.
+      const latestLocal = () => ((queryCache.get(queryKey) as Row[] | undefined) ?? rowsRef.current) as unknown[]
       const fetchPromise = (async () => {
         // Without a session for this user the request goes out as anon and RLS returns
         // an empty list, which is not the user's real data. Keep what we have, no toast.
         if (!(await isSignedInAs(user.id))) {
           cacheable = false
-          return rowsRef.current as unknown[]
+          return latestLocal()
+        }
+        // Unsent local edits are newer than anything the server knows: keep local rows.
+        // The engine tells us (onTableSynced) when to refetch.
+        if (await syncEngine.hasPending(user.id, table)) {
+          cacheable = false
+          return latestLocal()
         }
         const { data, error } = await supabase
           .from(table)
@@ -128,13 +199,20 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
           // Only toast when the browser thinks it is online; offline is expected.
           if (navigator.onLine) pushToast(MSG_LOAD)
           // Keep whatever we already have rather than blanking the view.
-          return rowsRef.current as unknown[]
+          return latestLocal()
         }
         const fetched = (data ?? []) as Row[]
         // Second guard: an empty answer over local rows is only believed while the session still holds.
         if (fetched.length === 0 && rowsRef.current.length > 0 && !(await isSignedInAs(user.id))) {
           cacheable = false
-          return rowsRef.current as unknown[]
+          return latestLocal()
+        }
+        // The answer predates a local change (or another tab queued one): it is stale.
+        // Checked last, with no await between this check and the write below.
+        const pendingNow = await syncEngine.hasPending(user.id, table)
+        if (pendingNow || tableVersion(table) !== versionAtStart) {
+          cacheable = false
+          return latestLocal()
         }
         void localDb.replaceAll(table, user.id, fetched, gen)
         return fetched as unknown[]
@@ -167,6 +245,47 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
     return () => window.removeEventListener('online', handler)
   }, [isGuest, user, refetch])
 
+  // The engine sent everything for this table, or the server refused a write: the server
+  // is now the truth. Mark the table changed so a fetch already in flight is discarded.
+  useEffect(() => {
+    if (isGuest || !user) return
+    const reconcile = () => {
+      bumpTableVersion(table)
+      inflightQueries.delete(queryKey)
+      void refetch(true)
+    }
+    const offSynced = syncEngine.onTableSynced(table, reconcile)
+    const offFailed = syncEngine.onFailed(failure => {
+      if (failure.table !== table) return
+      const now = Date.now()
+      if (now - (lastUndoneToast.get(table) ?? -Infinity) > TOAST_WINDOW_MS) {
+        lastUndoneToast.set(table, now)
+        pushToast(MSG_UNDONE(table))
+      }
+      reconcile()
+    })
+    return () => {
+      offSynced()
+      offFailed()
+    }
+  }, [isGuest, user, table, queryKey, refetch, pushToast])
+
+  // Local-first: change state, the shared cache and IndexedDB now, queue the server call,
+  // and return without waiting for the network. The sync engine sends it later.
+  const queueWrite = async (
+    entry: Pick<syncEngine.EnqueueInput, 'op' | 'row_id' | 'payload'>,
+    undo: () => void,
+    opts?: MutationOpts,
+  ) => {
+    try {
+      await syncEngine.enqueue({ ...entry, table, user_id: user!.id })
+    } catch (error) {
+      undo()
+      if (!opts?.silent) pushToast(MSG_SAVE)
+      throw error
+    }
+  }
+
   const create = async (values: Insert, opts?: MutationOpts) => {
     if (isGuest) {
       const newRow = {
@@ -177,22 +296,27 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
       setRowsAndCache(prev => [...prev, newRow])
       return newRow
     }
+    if (!user) throw new Error('Not signed in')
 
     const gen = localDb.getGeneration()
-    const { data, error } = await supabase
-      .from(table)
-      .insert(values as never)
-      .select()
-      .single()
-    if (error) {
-      if (!opts?.silent) pushToast(MSG_SAVE)
-      throw error
-    }
-    if (data) {
-      setRowsAndCache(prev => [...prev, data as Row])
-      void localDb.put(table, data as Row, gen)
-    }
-    return data as Row
+    const given = withoutUndefined(values as object)
+    const id = (given.id as string | undefined) ?? crypto.randomUUID()
+    const created_at = (given.created_at as string | undefined) ?? new Date().toISOString()
+    const payload = { ...given, id, user_id: user.id, created_at }
+    const row = { ...TABLE_DEFAULTS[table], ...payload } as unknown as Row
+
+    bumpTableVersion(table)
+    setRowsAndCache(prev => [...prev, row])
+    void localDb.put(table, row, gen)
+    await queueWrite(
+      { op: 'insert', row_id: id, payload },
+      () => {
+        setRowsAndCache(prev => prev.filter(r => r.id !== id))
+        void localDb.remove(table, id, gen)
+      },
+      opts,
+    )
+    return row
   }
 
   const update = async (id: string, updates: Partial<Insert>, opts?: MutationOpts) => {
@@ -201,23 +325,29 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
       setRowsAndCache(prev => prev.map(r => (r.id === id ? updated : r)))
       return updated
     }
+    if (!user) throw new Error('Not signed in')
 
-    const gen = localDb.getGeneration()
-    const { data, error } = await supabase
-      .from(table)
-      .update(updates as never)
-      .eq('id', id)
-      .select()
-      .single()
-    if (error) {
+    const current = ((queryCache.get(queryKey) as Row[] | undefined) ?? rowsRef.current).find(r => r.id === id)
+    if (!current) {
       if (!opts?.silent) pushToast(MSG_SAVE)
-      throw error
+      throw new Error(`${table}: row ${id} not found`)
     }
-    if (data) {
-      setRowsAndCache(prev => prev.map(r => (r.id === id ? (data as Row) : r)))
-      void localDb.put(table, data as Row, gen)
-    }
-    return data as Row
+    const gen = localDb.getGeneration()
+    const payload = withoutUndefined(updates as object)
+    const updated = { ...current, ...payload } as Row
+
+    bumpTableVersion(table)
+    setRowsAndCache(prev => prev.map(r => (r.id === id ? updated : r)))
+    void localDb.put(table, updated, gen)
+    await queueWrite(
+      { op: 'update', row_id: id, payload },
+      () => {
+        setRowsAndCache(prev => prev.map(r => (r.id === id ? current : r)))
+        void localDb.put(table, current, gen)
+      },
+      opts,
+    )
+    return updated
   }
 
   const remove = async (id: string, opts?: MutationOpts) => {
@@ -225,15 +355,23 @@ export function useSupabaseTable<Row extends { id: string }, Insert = Partial<Ro
       setRowsAndCache(prev => prev.filter(r => r.id !== id))
       return
     }
+    if (!user) throw new Error('Not signed in')
 
+    const current = ((queryCache.get(queryKey) as Row[] | undefined) ?? rowsRef.current).find(r => r.id === id)
     const gen = localDb.getGeneration()
-    const { error } = await supabase.from(table).delete().eq('id', id)
-    if (error) {
-      if (!opts?.silent) pushToast(MSG_DELETE)
-      throw error
-    }
+
+    bumpTableVersion(table)
     setRowsAndCache(prev => prev.filter(r => r.id !== id))
     void localDb.remove(table, id, gen)
+    await queueWrite(
+      { op: 'delete', row_id: id, payload: {} },
+      () => {
+        if (!current) return
+        setRowsAndCache(prev => [...prev, current])
+        void localDb.put(table, current, gen)
+      },
+      opts,
+    )
   }
 
   return { rows, setRows: setRowsAndCache, loading, refetch, create, update, remove }

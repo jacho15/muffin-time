@@ -2,15 +2,20 @@ import { useCallback, useEffect, useRef } from 'react'
 import { supabase } from '../lib/supabase'
 import * as localDb from '../lib/localDb'
 import type { RecurrenceException, RecurrenceExceptionInsert } from '../types/database'
-import { useSupabaseTable } from './useSupabaseTable'
+import { useSupabaseTable, type MutationOpts } from './useSupabaseTable'
+import { useAuth } from './useAuth'
+import { useToast } from './useToast'
+
+const MSG_DELETE = "Couldn't delete that. Check your connection and try again."
 
 export function useRecurrenceExceptions() {
+  const { isGuest } = useAuth()
+  const { pushToast } = useToast()
   const {
     rows: exceptions,
     setRows: setExceptions,
     loading,
     refetch,
-    remove,
   } = useSupabaseTable<RecurrenceException, RecurrenceExceptionInsert>('recurrence_exceptions', 'exception_date')
 
   const exceptionsRef = useRef(exceptions)
@@ -49,6 +54,27 @@ export function useRecurrenceExceptions() {
     [setExceptions],
   )
 
+  // Stage 3a: deleting stays an online call, like createException above. Queueing only the
+  // delete would let it land after a direct upsert of the same occurrence (uncheck, then
+  // re-check) and remove the new row. Stage 3b routes both through the outbox.
+  const deleteException = useCallback(
+    async (id: string, opts?: MutationOpts) => {
+      if (isGuest) {
+        setExceptions(prev => prev.filter(e => e.id !== id))
+        return
+      }
+      const gen = localDb.getGeneration()
+      const { error } = await supabase.from('recurrence_exceptions').delete().eq('id', id)
+      if (error) {
+        if (!opts?.silent) pushToast(MSG_DELETE)
+        throw error
+      }
+      setExceptions(prev => prev.filter(e => e.id !== id))
+      void localDb.remove('recurrence_exceptions', id, gen)
+    },
+    [isGuest, pushToast, setExceptions],
+  )
+
   const deleteExceptionsForParent = useCallback(
     async (parentType: string, parentId: string) => {
       const gen = localDb.getGeneration()
@@ -70,7 +96,7 @@ export function useRecurrenceExceptions() {
     exceptions,
     loading,
     createException,
-    deleteException: remove,
+    deleteException,
     deleteExceptionsForParent,
     refetch,
   }

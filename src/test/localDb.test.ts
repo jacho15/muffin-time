@@ -125,4 +125,156 @@ describe('localDb', () => {
     expect(await localDb.getAll('todos', 'u1')).toEqual([])
     await expect(localDb.putMany('todos', [row('a', 'u1')])).resolves.toBeUndefined()
   })
+
+  describe('outbox', () => {
+    const entry = (user_id: string, table: string, row_id: string) => ({
+      user_id,
+      table,
+      op: 'insert' as const,
+      row_id,
+      payload: { id: row_id },
+      created_at: '2026-01-01T00:00:00Z',
+      attempts: 0,
+    })
+    const add = (user: string, table: string, id: string) =>
+      localDb.outboxApply(user, () => ({ add: entry(user, table, id) }))
+
+    beforeEach(async () => {
+      await localDb.clearOutbox()
+    })
+
+    it('lists one user entries in the order they were added, with increasing seq', async () => {
+      const first = await add('u1', 'todos', 'a')
+      await add('u2', 'todos', 'x')
+      const second = await add('u1', 'events', 'b')
+      expect(second).toBeGreaterThan(first!)
+      expect((await localDb.outboxList('u1')).map(e => e.row_id)).toEqual(['a', 'b'])
+      expect((await localDb.outboxList('u2')).map(e => e.row_id)).toEqual(['x'])
+    })
+
+    it('counts per user and per table', async () => {
+      await add('u1', 'todos', 'a')
+      await add('u1', 'events', 'b')
+      await add('u2', 'todos', 'x')
+      expect(await localDb.outboxCount('u1')).toBe(2)
+      expect(await localDb.outboxCount('u1', 'todos')).toBe(1)
+      expect(await localDb.outboxCount('nobody')).toBe(0)
+    })
+
+    it('updates, removes and removes by row', async () => {
+      const seq = (await add('u1', 'todos', 'a'))!
+      await add('u1', 'todos', 'a')
+      await add('u1', 'todos', 'b')
+      await localDb.outboxUpdate(seq, { attempts: 2, last_error: 'x' })
+      expect((await localDb.outboxList('u1'))[0]).toMatchObject({ attempts: 2, last_error: 'x', row_id: 'a' })
+      await localDb.outboxUpdate(9999, { attempts: 1 })
+      await localDb.outboxRemove(seq)
+      expect(await localDb.outboxCount('u1')).toBe(2)
+      await localDb.outboxRemoveForRow('u1', 'todos', 'a')
+      expect((await localDb.outboxList('u1')).map(e => e.row_id)).toEqual(['b'])
+    })
+
+    it('applies a plan atomically and reports an unchanged plan as null', async () => {
+      await add('u1', 'todos', 'a')
+      expect(await localDb.outboxApply('u1', () => ({}))).toBeNull()
+      await localDb.outboxApply('u1', entries => ({ remove: entries.map(e => e.seq) }))
+      expect(await localDb.outboxCount('u1')).toBe(0)
+    })
+
+    it('claims the oldest entry of a user, and settles only while the claim holds', async () => {
+      await add('u2', 'todos', 'x')
+      await add('u1', 'todos', 'a')
+      await add('u1', 'todos', 'b')
+      expect(await localDb.outboxClaimHead('nobody')).toBeNull()
+      const claimed = (await localDb.outboxClaimHead('u1', 1234))!
+      expect(claimed).toMatchObject({ row_id: 'a', sending_at: 1234, claim: expect.any(String) })
+      expect((await localDb.outboxList('u1'))[0]).toEqual(claimed)
+
+      // A wrong token changes nothing.
+      await localDb.outboxSettle(claimed.seq, 'other')
+      await localDb.outboxSettle(claimed.seq, 'other', { attempts: 5 })
+      expect((await localDb.outboxList('u1'))[0]).toEqual(claimed)
+
+      // Changes release the claim.
+      await localDb.outboxSettle(claimed.seq, claimed.claim!, { attempts: 1, last_error: 'busy' })
+      const released = (await localDb.outboxList('u1'))[0]
+      expect(released).toMatchObject({ row_id: 'a', attempts: 1, last_error: 'busy' })
+      expect(released.sending_at).toBeUndefined()
+      expect(released.claim).toBeUndefined()
+
+      // No changes: the entry is removed.
+      const again = (await localDb.outboxClaimHead('u1'))!
+      await localDb.outboxSettle(again.seq, again.claim!)
+      expect((await localDb.outboxList('u1')).map(e => e.row_id)).toEqual(['b'])
+    })
+
+    it('reports pending entries per table, and none when there is no database at all', async () => {
+      await add('u1', 'todos', 'a')
+      expect(await localDb.outboxHasPending('u1', 'todos')).toBe(true)
+      expect(await localDb.outboxHasPending('u1', 'events')).toBe(false)
+      expect(await localDb.outboxHasPending('u2', 'todos')).toBe(false)
+      await localDb.closeDb()
+      vi.stubGlobal('indexedDB', undefined)
+      // Nothing can be queued without a database, so the network stays the source of truth.
+      expect(await localDb.outboxHasPending('u1', 'events')).toBe(false)
+    })
+
+    it('clearAll keeps the outbox; clearOutbox empties one user or all', async () => {
+      await add('u1', 'todos', 'a')
+      await add('u2', 'todos', 'x')
+      await localDb.put('todos', row('a', 'u1'))
+      await localDb.clearAll()
+      expect(await localDb.getAll('todos', 'u1')).toEqual([])
+      expect(await localDb.outboxCount('u1')).toBe(1)
+      await localDb.clearOutbox('u1')
+      expect(await localDb.outboxCount('u1')).toBe(0)
+      expect(await localDb.outboxCount('u2')).toBe(1)
+      await localDb.clearOutbox()
+      expect(await localDb.outboxCount('u2')).toBe(0)
+    })
+
+    it('degrades to empty results when IndexedDB is unavailable', async () => {
+      await localDb.closeDb()
+      vi.stubGlobal('indexedDB', undefined)
+      expect(await localDb.outboxList('u1')).toEqual([])
+      expect(await localDb.outboxApply('u1', () => ({ add: entry('u1', 'todos', 'a') }))).toBeUndefined()
+      await expect(localDb.clearOutbox()).resolves.toBeUndefined()
+    })
+
+    it('upgrades a version 1 database keeping its stores and data', async () => {
+      await localDb.closeDb()
+      await new Promise<void>((resolve, reject) => {
+        const request = indexedDB.deleteDatabase('muffin-time')
+        request.onsuccess = () => resolve()
+        request.onerror = () => reject(request.error)
+      })
+      // A database as stage 2 created it: version 1, no outbox store.
+      await new Promise<void>((resolve, reject) => {
+        const request = indexedDB.open('muffin-time', 1)
+        request.onupgradeneeded = () => {
+          const db = request.result
+          for (const name of localDb.LOCAL_TABLES)
+            db.createObjectStore(name, { keyPath: 'id' }).createIndex('user_id', 'user_id')
+          db.createObjectStore('meta')
+        }
+        request.onsuccess = () => {
+          const db = request.result
+          const tx = db.transaction(['todos', 'meta'], 'readwrite')
+          tx.objectStore('todos').put(row('old', 'u1'))
+          tx.objectStore('meta').put('v', 'k')
+          tx.oncomplete = () => {
+            db.close()
+            resolve()
+          }
+          tx.onerror = () => reject(tx.error)
+        }
+        request.onerror = () => reject(request.error)
+      })
+
+      expect(await localDb.getAll('todos', 'u1')).toEqual([row('old', 'u1')])
+      expect(await localDb.getMeta('k')).toBe('v')
+      expect(await add('u1', 'todos', 'a')).toEqual(expect.any(Number))
+      expect(await localDb.outboxCount('u1')).toBe(1)
+    })
+  })
 })

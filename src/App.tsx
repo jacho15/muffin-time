@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import { Moon } from 'lucide-react'
 import { AuthProvider, useAuth } from './hooks/useAuth'
 import { FocusTimerProvider } from './hooks/useFocusTimer'
+import { useSyncEngine } from './hooks/useSyncEngine'
 import { ToastProvider } from './hooks/useToast'
 import ErrorBoundary from './components/ErrorBoundary'
 import AppLayout from './components/layout/AppLayout'
@@ -104,10 +105,16 @@ function AuthRoute() {
   )
 }
 
+function SyncEngineRunner() {
+  useSyncEngine()
+  return null
+}
+
 export default function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
+        <SyncEngineRunner />
         <UpdatePrompt />
         <ErrorBoundary>
           <Routes>
